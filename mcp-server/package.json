@@ -6,7 +6,7 @@
     "dev": "npx tsx src/server.ts",
     "build": "npx tsc",
     "start": "node dist/server.js",
-    "test": "node --import tsx --test src/model.test.ts"
+    "test": "node --import tsx --test src/model.test.ts src/content.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
