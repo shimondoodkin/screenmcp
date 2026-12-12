@@ -21,12 +21,9 @@ Config is shared with the compiled client: <config dir>/screenmcp/config.toml
 from __future__ import annotations
 
 import argparse
-import base64
-import io
 import json
 import logging
 import os
-import platform
 import queue
 import secrets
 import socket
@@ -297,27 +294,6 @@ def _scroll_in_place(params: dict) -> dict:
     return {}
 
 
-def _play_audio(params: dict) -> dict:
-    """Phone protocol sends a whole WAV/MP3 file as base64 in 'audio_data'."""
-    raw = params.get("audio_data") or params.get("audio")
-    if not raw:
-        raise CommandError("missing audio_data")
-    data = base64.b64decode(raw)
-    if not data.startswith(b"RIFF"):
-        raise CommandError("only WAV audio is supported by the Python client")
-    if cli.IS_WIN:
-        import winsound
-        winsound.PlaySound(data, winsound.SND_MEMORY)
-        return {}
-    try:
-        import simpleaudio
-        import wave
-    except ImportError:
-        raise CommandError("play_audio needs the [audio] extra (pip install simpleaudio)") from None
-    simpleaudio.WaveObject.from_wave_read(wave.open(io.BytesIO(data))).play().wait_done()
-    return {}
-
-
 def _list_cameras(params: dict) -> dict:
     res = _mcp_to_result(cli.cmd_list_cameras({}))
     return {"cameras": [{"id": str(i), "facing": "external"} for i in res.get("cameras", [])]}
@@ -331,21 +307,15 @@ def _camera(params: dict) -> dict:
     return _mcp_to_result(cli.cmd_camera({"index": index}))
 
 
-def _ui_tree(params: dict) -> dict:
-    raise CommandError("ui_tree is not implemented in the Python client; use screenshot instead")
-
-
 SPECIAL_COMMANDS: Dict[str, Callable[[dict], Any]] = {
-    "play_audio": _play_audio,
     "list_cameras": _list_cameras,
     "camera": _camera,
-    "ui_tree": _ui_tree,
 }
 
 # Commands whose coordinates/screenshots honour max_screenshot_width/height from config.
 _SIZED_COMMANDS = {
     "screenshot", "screenshot_region", "get_screen_size", "click", "long_click", "drag",
-    "scroll", "mouse_scroll", "right_click", "middle_click", "double_click", "mouse_move",
+    "scroll", "mouse_scroll", "right_click", "middle_click", "double_click", "mouse_move", "ui_tree",
 }
 
 
@@ -381,7 +351,7 @@ class CommandRunner:
             return {"id": cmd_id, "status": "ok", "result": self.run(cmd, params)}
         except KeyError as e:
             return {"id": cmd_id, "status": "error", "error": f"missing {e.args[0]}"}
-        except CommandError as e:
+        except (CommandError, cli.UiTreeError) as e:
             return {"id": cmd_id, "status": "error", "error": str(e)}
         except Exception as e:  # never let a command kill the connection
             log.exception("command %s failed", cmd)
