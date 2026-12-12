@@ -606,7 +606,21 @@ impl TrayApp {
 }
 
 impl eframe::App for TrayApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // eframe always calls `set_visible(true)` on the root window after the
+        // first frame, ignoring `with_visible(false)`, so the placeholder main
+        // viewport shows up as a small empty window. We can't simply hide it
+        // again: Windows doesn't deliver WM_PAINT to hidden windows, which
+        // would stop `update()` (and with it menu/status/auth handling).
+        // Instead keep it "visible" but make it fully transparent,
+        // click-through and a tool window (no taskbar / Alt-Tab entry).
+        // Re-checked every frame because winit rewrites the extended style
+        // whenever it changes window flags.
+        #[cfg(windows)]
+        cloak_placeholder_window(frame);
+        #[cfg(not(windows))]
+        let _ = frame;
+
         // Poll periodically for tray events, status changes, auth events
         ctx.request_repaint_after(Duration::from_millis(200));
 
@@ -708,6 +722,51 @@ impl eframe::App for TrayApp {
     }
 }
 
+/// Make the placeholder root window invisible to the user while keeping it
+/// mapped, so Windows keeps delivering paint messages that drive `update()`.
+#[cfg(windows)]
+fn cloak_placeholder_window(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        GWL_EXSTYLE, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
+    };
+
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+
+    let want = (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).0 as isize;
+    let unwanted = WS_EX_APPWINDOW.0 as isize;
+
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & want == want && ex & unwanted == 0 {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | want) & !unwanted);
+        // Alpha 0: the window is composited fully transparent.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        // Apply the style change (taskbar/Alt-Tab membership is re-evaluated).
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Build and run the system tray event loop. This blocks the main thread.
 pub fn run_tray(
     ws_cmd_tx: mpsc::Sender<WsCommand>,
@@ -718,7 +777,13 @@ pub fn run_tray(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_visible(false)
+            // Undecorated so Windows doesn't enforce a title-bar minimum
+            // width (that's what made the "small empty window").
+            .with_decorations(false)
+            .with_resizable(false)
             .with_inner_size([1.0, 1.0])
+            .with_mouse_passthrough(true)
+            .with_active(false)
             .with_taskbar(false),
         ..Default::default()
     };

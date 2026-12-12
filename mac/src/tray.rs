@@ -215,6 +215,9 @@ pub struct TrayApp {
 
     // Quit flag
     should_quit: bool,
+
+    // Hide the placeholder main viewport on the first frame
+    first_frame: bool,
 }
 
 impl TrayApp {
@@ -376,6 +379,7 @@ impl TrayApp {
             show_local_mode: Arc::new(AtomicBool::new(false)),
             focus_local_mode: Arc::new(AtomicBool::new(false)),
             should_quit: false,
+            first_frame: true,
         }
     }
 
@@ -596,6 +600,15 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe always calls `set_visible(true)` on the root window after the
+        // first frame, ignoring `with_visible(false)`, which leaves a small
+        // empty window on screen. Hide the placeholder main viewport again.
+        // The command is applied after eframe's own set_visible(true).
+        if self.first_frame {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.first_frame = false;
+        }
+
         // Poll periodically for tray events, status changes, auth events
         ctx.request_repaint_after(Duration::from_millis(200));
 
@@ -708,7 +721,9 @@ pub fn run_tray(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_visible(false)
+            .with_decorations(false)
             .with_inner_size([1.0, 1.0])
+            .with_position([-30000.0, -30000.0])
             .with_taskbar(false),
         ..Default::default()
     };
