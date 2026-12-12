@@ -103,7 +103,7 @@ def nav_keymap():
 # Lazy backend singletons (overridable in tests).
 _mouse = None
 _keyboard = None
-_grabber = None
+_grabber_local = None  # threading.local: one mss instance per thread (see grabber())
 
 
 def mouse():
@@ -123,11 +123,18 @@ def keyboard():
 
 
 def grabber():
-    global _grabber
-    if _grabber is None:
+    """Per-thread mss instance. On Windows an mss object holds GDI device contexts that
+    only work on the thread that created it; using it from another thread fails with
+    "BitBlt failed". The cloud client runs commands on a new thread after every reconnect."""
+    global _grabber_local
+    if _grabber_local is None:
+        import threading
+        _grabber_local = threading.local()
+    g = getattr(_grabber_local, "mss", None)
+    if g is None:
         import mss
-        _grabber = mss.mss()
-    return _grabber
+        g = _grabber_local.mss = mss.mss()
+    return g
 
 
 # === VISION ===

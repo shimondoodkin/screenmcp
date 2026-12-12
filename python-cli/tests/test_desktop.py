@@ -257,6 +257,13 @@ def test_cloud_mode_round_trip(tmp_path, fakes):
         assert w.responses[2] == {"id": 42, "status": "ok", "result": {}}
         assert w.responses[3] == {"ack": 43}
         assert w.responses[4]["status"] == "ok" and "image" in w.responses[4]["result"]
+        # A replayed command (same id/cmd/params) is acked and answered but not run again.
+        clicks = len(fakes.events)
+        w.phone.send(json.dumps({"id": 42, "cmd": "click", "params": {"x": 1, "y": 1}}))
+        assert _wait(lambda: len(w.responses) >= 7)
+        assert w.responses[5:7] == [{"ack": 42}, {"id": 42, "status": "ok", "result": {}}]
+        assert len(fakes.events) == clicks
+        assert client.last_ack == 43
         client.stop()
     finally:
         w.close()
@@ -294,3 +301,42 @@ def test_bad_token_reports_error(tmp_path, fakes):
         client.stop()
     finally:
         w.close()
+
+
+def test_reconnect_sends_last_ack(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_test", "api_url": w.api_url,
+                                         "worker_url": f"ws://127.0.0.1:{w.ws_port}", "device_id": "ab" * 16})
+    client = d.DeviceClient(cfg)
+    try:
+        client.start()
+        assert w.phone_ready.wait(10)
+        w.phone.send(json.dumps({"id": 7, "cmd": "click", "params": {"x": 1, "y": 1}}))
+        assert _wait(lambda: len(w.responses) >= 2)
+        w.phone_ready.clear()
+        client.connect()  # e.g. an SSE wake-up
+        assert w.phone_ready.wait(10)
+        assert w.auth["last_ack"] == 7
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_new_command_with_reused_id_still_runs(tmp_path, fakes):
+    client = d.DeviceClient(d.Config(tmp_path / "c.toml", {"token": "x"}))
+    client.handle_command({"id": 5, "cmd": "click", "params": {"x": 1, "y": 1}})
+    client.handle_command({"id": 5, "cmd": "click", "params": {"x": 2, "y": 2}})  # worker restarted
+    assert len(fakes.events) == 2
+    client.handle_command({"id": 1, "cmd": "click", "params": {"x": 3, "y": 3}})
+    assert client.last_ack == 1  # lower unseen id resets the counter
+
+
+def test_second_instance_with_same_config_is_refused(tmp_path):
+    cfg = d.Config(tmp_path / "c.toml", {})
+    first = d.acquire_instance_lock(cfg)
+    assert first is not None
+    import subprocess, sys
+    code = ("import screenmcp_desktop as d, pathlib, sys; "
+            f"sys.exit(0 if d.acquire_instance_lock(d.Config(pathlib.Path({str(cfg.path)!r}), {{}})) is None else 1)")
+    assert subprocess.run([sys.executable, "-c", code], cwd=str(d.Path(d.__file__).parent)).returncode == 0
+    first.close()

@@ -209,3 +209,17 @@ def test_screenshot_with_model_resizes_to_provider_space(monkeypatch):
                         lambda shot, target=None, overlay=None: captured.setdefault("target", target) or real_encode(shot, target, overlay))
     app.cmd_screenshot({"model": "gemini"})  # 2912x1638 -> gemini 1920x1080
     assert captured["target"] == (1920, 1080)
+
+
+def test_grabber_is_per_thread(monkeypatch):
+    import sys, threading, types
+    made = []
+    fake = types.SimpleNamespace(mss=lambda: made.append(object()) or made[-1])
+    monkeypatch.setitem(sys.modules, "mss", fake)
+    monkeypatch.setattr(app, "_grabber_local", None)
+    a = app.grabber()
+    assert app.grabber() is a                     # reused on the same thread
+    other = []
+    t = threading.Thread(target=lambda: other.append(app.grabber()))
+    t.start(); t.join()
+    assert other[0] is not a and len(made) == 2   # fresh instance on a new thread
