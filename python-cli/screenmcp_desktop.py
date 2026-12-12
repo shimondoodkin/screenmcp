@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""ScreenMCP desktop client in plain Python (open-source alternative to the compiled app).
+
+Connects this computer to a ScreenMCP server as a controllable "phone" device,
+speaking the same protocol as the Rust desktop clients (windows/, linux/, mac/):
+
+  1. POST {api}/api/devices/register        register this device (idempotent upsert)
+  2. POST {api}/api/discover                 get the relay worker URL
+  3. GET  {worker}/events?device_id=...      SSE: wait for {"type":"connect","wsUrl",...}
+  4. WS   {worker}                           {"type":"auth","user_id":<token>,"role":"phone",...}
+  5. per command: send {"ack":id}, run it, send {"id","status":"ok"|"error","result"|"error"}
+
+Command execution reuses the handlers from screenmcp_cli.py, so both entry points
+share one implementation of screenshots, mouse, keyboard, clipboard and windows.
+
+Headless by default. Pass --gui for a tray icon and a small settings window.
+
+Config is shared with the compiled client: <config dir>/screenmcp/config.toml
+(Windows %APPDATA%, macOS ~/Library/Application Support, Linux ~/.config).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import logging
+import os
+import platform
+import queue
+import secrets
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+import screenmcp_cli as cli
+
+VERSION = "0.1.0"
+DEFAULT_API_URL = "https://api.screenmcp.com"
+SIGN_IN_URL = "https://screenmcp.com/auth/desktop?port={port}"
+
+log = logging.getLogger("screenmcp")
+
+
+# === CONFIG ==================================================================
+def config_dir() -> Path:
+    """Same base directory as Rust's dirs::config_dir(), plus 'screenmcp'."""
+    if cli.IS_WIN:
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    elif cli.IS_MAC:
+        base = str(Path.home() / "Library" / "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "screenmcp"
+
+
+def _load_toml(path: Path) -> Dict[str, Any]:
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:  # pragma: no cover
+        import tomli as tomllib
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return json.dumps(str(v))  # JSON string escapes are valid TOML basic strings
+
+
+# Field name -> default. Names and defaults match windows/src/config.rs so the
+# Python client and the compiled client can share one config file.
+CONFIG_DEFAULTS: Dict[str, Any] = {
+    "api_url": DEFAULT_API_URL,
+    "worker_url": "",
+    "token": "",
+    "email": "",
+    "auto_connect": True,
+    "screenshot_quality": 80,
+    "max_screenshot_width": 0,
+    "max_screenshot_height": 0,
+    "device_id": "",
+    "device_name": "",            # Python-only, ignored by the Rust client
+    "opensource_server_enabled": False,
+    "opensource_user_id": "",
+    "opensource_api_url": "",
+    "local_mode_key": "",
+    "local_mode_port": 6767,
+}
+
+
+class Config:
+    def __init__(self, path: Optional[Path] = None, values: Optional[Dict[str, Any]] = None):
+        self.path = path or (config_dir() / "config.toml")
+        self.values: Dict[str, Any] = dict(CONFIG_DEFAULTS)
+        if values:
+            self.values.update(values)
+
+    def __getattr__(self, name: str) -> Any:
+        values = self.__dict__.get("values", {})
+        if name in values:
+            return values[name]
+        raise AttributeError(name)
+
+    def set(self, **kw: Any) -> None:
+        self.values.update(kw)
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None) -> "Config":
+        cfg = cls(path)
+        if cfg.path.exists():
+            try:
+                cfg.values.update(_load_toml(cfg.path))
+            except Exception as e:
+                log.warning("failed to parse %s: %s (using defaults)", cfg.path, e)
+        if not cfg.device_id:
+            cfg.values["device_id"] = secrets.token_hex(16)  # 128-bit, like the Rust client
+            log.info("generated new device_id %s", cfg.device_id)
+            cfg.save()
+        return cfg
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for k, v in self.values.items():
+            # Rust models these as Option<_>: an absent key means "not set".
+            if k in ("worker_url", "max_screenshot_width", "max_screenshot_height") and not v:
+                continue
+            if isinstance(v, (str, bool, int, float)):
+                lines.append(f"{k} = {_toml_value(v)}")
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        try:
+            os.chmod(self.path, 0o600)  # holds the API key
+        except OSError:
+            pass
+        log.info("config saved to %s", self.path)
+
+    # Same rules as config.rs is_ready / effective_token / effective_api_url.
+    @property
+    def opensource(self) -> bool:
+        return bool(self.opensource_server_enabled and self.opensource_user_id and self.opensource_api_url)
+
+    def is_ready(self) -> bool:
+        return self.opensource or bool(self.token)
+
+    def effective_token(self) -> str:
+        if self.opensource_server_enabled and self.opensource_user_id:
+            return self.opensource_user_id
+        return self.token
+
+    def effective_api_url(self) -> str:
+        if self.opensource_server_enabled and self.opensource_api_url:
+            return self.opensource_api_url.rstrip("/")
+        return (self.api_url or DEFAULT_API_URL).rstrip("/")
+
+    def effective_device_name(self) -> str:
+        return self.device_name or socket.gethostname() or f"{platform_name().title()} Desktop"
+
+
+def platform_name() -> str:
+    if cli.IS_WIN:
+        return "windows"
+    if cli.IS_MAC:
+        return "mac"
+    return "linux"
+
+
+# === HTTP API ================================================================
+class ApiError(Exception):
+    pass
+
+
+def _http_json(method: str, url: str, token: str, body: Optional[dict] = None, timeout: float = 20) -> dict:
+    data = json.dumps(body if body is not None else {}).encode() if method == "POST" else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": f"screenmcp-python/{VERSION}",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise ApiError(f"{method} {url} -> HTTP {e.code}: {detail}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiError(f"{method} {url} failed: {e}") from None
+    try:
+        return json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        raise ApiError(f"{method} {url} returned non-JSON: {raw[:200]}") from None
+
+
+def register_device(cfg: Config) -> dict:
+    return _http_json("POST", f"{cfg.effective_api_url()}/api/devices/register", cfg.effective_token(), {
+        "deviceId": cfg.device_id,
+        "deviceName": cfg.effective_device_name(),
+        "deviceModel": f"{platform_name().title()} Desktop (Python)",
+        "platform": platform_name(),
+        "role": "phone",
+    })
+
+
+def unregister_device(cfg: Config) -> dict:
+    return _http_json("POST", f"{cfg.effective_api_url()}/api/devices/unregister",
+                      cfg.effective_token(), {"deviceId": cfg.device_id})
+
+
+def discover_worker(cfg: Config, with_device: bool = False) -> str:
+    body = {"device_id": cfg.device_id} if with_device else {}
+    data = _http_json("POST", f"{cfg.effective_api_url()}/api/discover", cfg.effective_token(), body)
+    url = data.get("wsUrl")
+    if not url:
+        raise ApiError("discover returned no wsUrl")
+    return url
+
+
+def to_ws_url(url: str) -> str:
+    if url.startswith(("ws://", "wss://")):
+        return url
+    if url.startswith("https://"):
+        return "wss://" + url[len("https://"):]
+    if url.startswith("http://"):
+        return "ws://" + url[len("http://"):]
+    return "wss://" + url
+
+
+def to_http_url(url: str) -> str:
+    return url.replace("wss://", "https://", 1).replace("ws://", "http://", 1).rstrip("/")
+
+
+def parse_sse_block(block: str) -> Optional[dict]:
+    """Return the JSON payload of one SSE event block, or None."""
+    data = [line[5:].lstrip() for line in block.splitlines() if line.startswith("data:")]
+    if not data:
+        return None
+    try:
+        return json.loads("\n".join(data))
+    except json.JSONDecodeError:
+        log.warning("SSE: unparseable event: %s", data)
+        return None
+
+
+# === COMMAND EXECUTION =======================================================
+class CommandError(Exception):
+    pass
+
+
+def _mcp_to_result(out: dict) -> Any:
+    """Convert a screenmcp_cli MCP tool result into the phone-protocol result value."""
+    content = (out or {}).get("content") or []
+    if out.get("isError"):
+        raise CommandError(content[0].get("text", "error") if content else "error")
+    if not content:
+        return {}
+    block = content[0]
+    if block.get("type") == "image":
+        return {"image": block["data"]}
+    try:
+        obj = json.loads(block.get("text", "{}"))
+    except json.JSONDecodeError:
+        return {"text": block.get("text", "")}
+    if isinstance(obj, dict):
+        if obj.get("status") == "error":
+            raise CommandError(obj.get("error", "error"))
+        if obj.get("unsupported"):
+            raise CommandError(f"unsupported on this client: {obj.get('reason', '')}".strip())
+        obj.pop("status", None)
+    return obj
+
+
+def _scroll_in_place(params: dict) -> dict:
+    """scroll without x/y: wheel at the current cursor position (Rust client allows this)."""
+    direction = params.get("direction")
+    if direction:
+        amount = int(params.get("amount", 3))
+        dx, dy = {"up": (0, amount), "down": (0, -amount),
+                  "left": (-amount, 0), "right": (amount, 0)}.get(direction, (None, None))
+        if dx is None:
+            raise CommandError(f"unknown scroll direction: {direction}")
+    else:
+        dx, dy = int(params.get("dx", 0)), int(params.get("dy", 0))
+    cli.mouse().scroll(dx, dy)
+    return {}
+
+
+def _play_audio(params: dict) -> dict:
+    """Phone protocol sends a whole WAV/MP3 file as base64 in 'audio_data'."""
+    raw = params.get("audio_data") or params.get("audio")
+    if not raw:
+        raise CommandError("missing audio_data")
+    data = base64.b64decode(raw)
+    if not data.startswith(b"RIFF"):
+        raise CommandError("only WAV audio is supported by the Python client")
+    if cli.IS_WIN:
+        import winsound
+        winsound.PlaySound(data, winsound.SND_MEMORY)
+        return {}
+    try:
+        import simpleaudio
+        import wave
+    except ImportError:
+        raise CommandError("play_audio needs the [audio] extra (pip install simpleaudio)") from None
+    simpleaudio.WaveObject.from_wave_read(wave.open(io.BytesIO(data))).play().wait_done()
+    return {}
+
+
+def _list_cameras(params: dict) -> dict:
+    res = _mcp_to_result(cli.cmd_list_cameras({}))
+    return {"cameras": [{"id": str(i), "facing": "external"} for i in res.get("cameras", [])]}
+
+
+def _camera(params: dict) -> dict:
+    try:
+        index = int(params.get("camera", params.get("index", 0)))
+    except (TypeError, ValueError):
+        raise CommandError(f"invalid camera id: {params.get('camera')}") from None
+    return _mcp_to_result(cli.cmd_camera({"index": index}))
+
+
+def _ui_tree(params: dict) -> dict:
+    raise CommandError("ui_tree is not implemented in the Python client; use screenshot instead")
+
+
+SPECIAL_COMMANDS: Dict[str, Callable[[dict], Any]] = {
+    "play_audio": _play_audio,
+    "list_cameras": _list_cameras,
+    "camera": _camera,
+    "ui_tree": _ui_tree,
+}
+
+# Commands whose coordinates/screenshots honour max_screenshot_width/height from config.
+_SIZED_COMMANDS = {
+    "screenshot", "screenshot_region", "get_screen_size", "click", "long_click", "drag",
+    "scroll", "mouse_scroll", "right_click", "middle_click", "double_click", "mouse_move",
+}
+
+
+class CommandRunner:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def _apply_config_sizing(self, cmd: str, params: dict) -> None:
+        if cmd not in _SIZED_COMMANDS or "max_width" in params or "max_height" in params:
+            return
+        if params.get("model"):
+            return
+        if self.cfg.max_screenshot_width:
+            params["max_width"] = self.cfg.max_screenshot_width
+        if self.cfg.max_screenshot_height:
+            params["max_height"] = self.cfg.max_screenshot_height
+
+    def run(self, cmd: str, params: Optional[dict]) -> Any:
+        params = dict(params or {})
+        self._apply_config_sizing(cmd, params)
+        if cmd in SPECIAL_COMMANDS:
+            return SPECIAL_COMMANDS[cmd](params)
+        if cmd in ("scroll", "mouse_scroll") and ("x" not in params or "y" not in params):
+            return _scroll_in_place(params)
+        tool = cli.TOOLS.get(cmd)
+        if tool is None:
+            raise CommandError(f"unknown command: {cmd}")
+        return _mcp_to_result(tool["handler"](params))
+
+    def execute(self, cmd_id: int, cmd: str, params: Optional[dict]) -> dict:
+        """Return a phone-protocol response: {id, status, result?|error?}."""
+        try:
+            return {"id": cmd_id, "status": "ok", "result": self.run(cmd, params)}
+        except KeyError as e:
+            return {"id": cmd_id, "status": "error", "error": f"missing {e.args[0]}"}
+        except CommandError as e:
+            return {"id": cmd_id, "status": "error", "error": str(e)}
+        except Exception as e:  # never let a command kill the connection
+            log.exception("command %s failed", cmd)
+            return {"id": cmd_id, "status": "error", "error": f"{type(e).__name__}: {e}"}
+
+
+# === RELAY CONNECTION ========================================================
+DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING = "Disconnected", "Connecting...", "Connected", "Reconnecting..."
+
+
+class DeviceClient:
+    """SSE listener + WebSocket connection to the relay worker, on background threads.
+
+    Mirrors windows/src/ws.rs and sse.rs:
+      * cloud mode (API key): keep a WebSocket open via discover, and also listen on
+        SSE for "connect" events that point at a specific worker;
+      * open-source mode: only connect when an SSE "connect" event arrives.
+    """
+
+    AUTH_TIMEOUT = 10
+    PING_TIMEOUT = 90       # drop the socket if the server stops pinging
+    MAX_BACKOFF = 30
+
+    def __init__(self, cfg: Config, on_status: Optional[Callable[[str], None]] = None):
+        self.cfg = cfg
+        self.runner = CommandRunner(cfg)
+        self.on_status = on_status
+        self.status = DISCONNECTED
+        self.worker_url = ""
+        self.commands_handled = 0
+        self._lock = threading.Lock()
+        self._gen = 0                     # bumps on every connect/disconnect; stale threads exit
+        self._ws = None
+        self._stopped = threading.Event()
+        self._sse_gen = 0
+
+    # -- status ---------------------------------------------------------------
+    def _set_status(self, status: str) -> None:
+        if status != self.status:
+            log.info("status: %s", status)
+        self.status = status
+        if self.on_status:
+            try:
+                self.on_status(status)
+            except Exception:
+                log.exception("status callback failed")
+
+    # -- lifecycle ------------------------------------------------------------
+    def start(self) -> None:
+        self._stopped.clear()
+        if not self.cfg.is_ready():
+            self._set_status("Error: not configured (set an API key)")
+            return
+        self._start_sse()
+        if self.cfg.auto_connect and not self.cfg.opensource:
+            self.connect()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._sse_gen += 1
+        self.disconnect()
+
+    def restart(self, cfg: Optional[Config] = None) -> None:
+        self.stop()
+        if cfg is not None:
+            self.cfg = cfg
+            self.runner = CommandRunner(cfg)
+        self.start()
+
+    def connect(self, ws_url: Optional[str] = None, auto_reconnect: bool = True) -> None:
+        """Replace any current connection with a new one (optionally to a fixed worker URL)."""
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._close_ws()
+        threading.Thread(target=self._connection_loop, args=(gen, ws_url, auto_reconnect),
+                         name=f"ws-{gen}", daemon=True).start()
+
+    def disconnect(self) -> None:
+        with self._lock:
+            self._gen += 1
+            self._close_ws()
+        self._set_status(DISCONNECTED)
+
+    def _close_ws(self) -> None:
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def _current(self, gen: int) -> bool:
+        return gen == self._gen and not self._stopped.is_set()
+
+    # -- websocket ------------------------------------------------------------
+    def _connection_loop(self, gen: int, ws_url: Optional[str], auto_reconnect: bool) -> None:
+        attempt = 0
+        while self._current(gen):
+            self._set_status(CONNECTING if attempt == 0 else RECONNECTING)
+            try:
+                url = to_ws_url(ws_url or self.cfg.worker_url or discover_worker(self.cfg))
+                if self._serve(gen, url):
+                    attempt = 0  # was authenticated: reset backoff
+            except Exception as e:
+                log.warning("connection error: %s", e)
+                if self._current(gen):
+                    self._set_status(f"Error: {e}")
+            if not (auto_reconnect and self._current(gen)):
+                break
+            delay = min(2 ** attempt, self.MAX_BACKOFF)
+            attempt += 1
+            log.info("reconnecting in %ss", delay)
+            if self._stopped.wait(delay):
+                break
+        if self._current(gen):
+            self._set_status(DISCONNECTED)
+
+    def _serve(self, gen: int, url: str) -> bool:
+        """Connect, authenticate and serve commands until the socket closes.
+        Returns True if authentication succeeded."""
+        from websockets.exceptions import ConnectionClosed
+        from websockets.sync.client import connect as ws_connect
+
+        log.info("connecting to worker %s", url)
+        with ws_connect(url, open_timeout=15, max_size=64 * 1024 * 1024,
+                        user_agent_header=f"screenmcp-python/{VERSION}") as ws:
+            with self._lock:
+                if not self._current(gen):
+                    return False
+                self._ws = ws
+            self.worker_url = url
+            try:
+                self._authenticate(ws)
+                self._set_status(CONNECTED)
+                self._command_loop(gen, ws)
+                return True
+            except ConnectionClosed as e:
+                log.info("websocket closed: %s", e)
+                return self.status == CONNECTED
+            finally:
+                with self._lock:
+                    if self._ws is ws:
+                        self._ws = None
+
+    def _authenticate(self, ws) -> None:
+        ws.send(json.dumps({
+            "type": "auth",
+            "user_id": self.cfg.effective_token(),
+            "role": "phone",
+            "device_id": self.cfg.device_id,
+            "last_ack": 0,
+        }))
+        deadline = time.monotonic() + self.AUTH_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ApiError("auth timeout")
+            msg = json.loads(ws.recv(timeout=remaining))
+            if msg.get("type") == "auth_ok":
+                log.info("authenticated as phone (device %s)", self.cfg.device_id)
+                return
+            if msg.get("type") == "auth_fail":
+                raise ApiError(f"auth failed: {msg.get('error', 'unknown')}")
+
+    def _command_loop(self, gen: int, ws) -> None:
+        last_ping = time.monotonic()
+        while self._current(gen):
+            try:
+                raw = ws.recv(timeout=1)
+            except TimeoutError:
+                if time.monotonic() - last_ping > self.PING_TIMEOUT:
+                    log.warning("no ping in %ss, reconnecting", self.PING_TIMEOUT)
+                    return
+                continue
+            try:
+                msg = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if msg.get("type") == "ping":
+                ws.send(json.dumps({"type": "pong"}))
+                last_ping = time.monotonic()
+                continue
+            if "id" in msg and "cmd" in msg:
+                cmd_id, cmd = msg["id"], msg["cmd"]
+                log.info("command id=%s cmd=%s", cmd_id, cmd)
+                ws.send(json.dumps({"ack": cmd_id}))
+                resp = self.runner.execute(cmd_id, cmd, msg.get("params"))
+                ws.send(json.dumps(resp))
+                self.commands_handled += 1
+                last_ping = time.monotonic()
+
+    # -- SSE ------------------------------------------------------------------
+    def _start_sse(self) -> None:
+        self._sse_gen += 1
+        threading.Thread(target=self._sse_loop, args=(self._sse_gen,), name="sse", daemon=True).start()
+
+    def _sse_loop(self, sse_gen: int) -> None:
+        backoff = 1
+        while sse_gen == self._sse_gen and not self._stopped.is_set():
+            try:
+                url = f"{to_http_url(discover_worker(self.cfg, with_device=True))}/events?device_id={self.cfg.device_id}"
+            except Exception as e:
+                log.warning("SSE: discover failed (%s), using api events endpoint", e)
+                url = f"{self.cfg.effective_api_url()}/api/events"
+            try:
+                self._sse_stream(sse_gen, url)
+                backoff = 1  # was connected, then dropped
+            except Exception as e:
+                log.warning("SSE: %s", e)
+                backoff = min(backoff * 2, 60)
+            if self._stopped.wait(backoff):
+                return
+
+    def _sse_stream(self, sse_gen: int, url: str) -> None:
+        log.info("SSE: connecting to %s", url)
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {self.cfg.effective_token()}",
+            "Accept": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "User-Agent": f"screenmcp-python/{VERSION}",
+        })
+        try:
+            resp = urllib.request.urlopen(req, timeout=75)  # worker sends a heartbeat every 30s
+        except urllib.error.HTTPError as e:
+            raise ApiError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}") from None
+        log.info("SSE: connected")
+        block = []
+        with resp:
+            while sse_gen == self._sse_gen and not self._stopped.is_set():
+                line = resp.readline()
+                if not line:
+                    return  # server closed the stream
+                line = line.decode("utf-8", "replace").rstrip("\r\n")
+                if line:
+                    block.append(line)
+                    continue
+                event = parse_sse_block("\n".join(block))
+                block = []
+                if event:
+                    self._on_sse_event(event)
+
+    def _on_sse_event(self, event: dict) -> None:
+        if event.get("type") != "connect":
+            return
+        target = event.get("target_device_id", "")
+        ws_url = event.get("wsUrl")
+        if target != self.cfg.device_id or not ws_url:
+            log.debug("SSE: connect for %s, ignoring", target)
+            return
+        log.info("SSE: connect event -> %s", ws_url)
+        # Cloud mode keeps reconnecting on its own; open-source mode waits for the next event.
+        self.connect(ws_url, auto_reconnect=not self.cfg.opensource)
+
+
+# === BROWSER SIGN-IN =========================================================
+def browser_sign_in(cfg: Config, timeout: float = 300,
+                    on_done: Optional[Callable[[bool, str], None]] = None) -> threading.Thread:
+    """Open screenmcp.com/auth/desktop; the page redirects to a local callback with an API key.
+    Same flow as windows/src/auth.rs. Runs in a background thread."""
+    result: Dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            ok = parsed.path == "/callback" and bool(token)
+            if ok:
+                result["token"], result["email"] = token, (qs.get("email") or [""])[0]
+            body = ("<h2 style='color:#2e7d32'>&#10004; Signed in. You can close this tab.</h2>" if ok
+                    else "<h2 style='color:#c62828'>Sign-in failed. No token received.</h2>")
+            page = f"<!DOCTYPE html><html><body style='font-family:system-ui;text-align:center;padding:60px'>{body}</body></html>"
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 1
+    url = SIGN_IN_URL.format(port=server.server_address[1])
+
+    def run():
+        log.info("opening browser for sign-in: %s", url)
+        if not webbrowser.open(url):
+            print(f"Open this URL to sign in: {url}", file=sys.stderr)
+        deadline = time.monotonic() + timeout
+        while "token" not in result and time.monotonic() < deadline:
+            server.handle_request()
+        server.server_close()
+        if "token" in result:
+            cfg.set(token=result["token"], email=result["email"], opensource_server_enabled=False,
+                    opensource_user_id="", opensource_api_url="")
+            cfg.save()
+            log.info("signed in as %s", result["email"] or "(unknown)")
+        if on_done:
+            on_done("token" in result, result.get("email", ""))
+
+    t = threading.Thread(target=run, name="sign-in", daemon=True)
+    t.start()
+    return t
+
+
+# === GUI (--gui) =============================================================
+_STATUS_COLORS = {CONNECTED: "#2e7d32", CONNECTING: "#f9a825", RECONNECTING: "#f9a825", DISCONNECTED: "#757575"}
+
+
+def make_icon_image(status: str, size: int = 64):
+    from PIL import Image, ImageDraw
+    color = _STATUS_COLORS.get(status, "#c62828")  # anything else is an error
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([6, 4, size - 6, size - 4], radius=10, fill="#1976d2")      # screen
+    d.rectangle([12, 10, size - 12, size - 16], fill="#e3f2fd")
+    r = size // 6
+    d.ellipse([size - 2 * r - 2, size - 2 * r - 2, size - 2, size - 2], fill=color, outline="white", width=2)
+    return img
+
+
+def run_gui(client: DeviceClient) -> None:
+    try:
+        import pystray
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except ImportError as e:
+        sys.exit(f"--gui needs pystray and tkinter ({e}). Install with: pip install 'screenmcp-cli[gui]'"
+                 " (on Linux also: sudo apt install python3-tk)")
+
+    root = tk.Tk()
+    root.withdraw()
+    root.title("ScreenMCP")
+    ui_calls: "queue.Queue[Callable[[], None]]" = queue.Queue()
+
+    def on_ui(fn: Callable[[], None]) -> None:
+        ui_calls.put(fn)  # tkinter is not thread-safe: run on the main loop
+
+    def pump() -> None:
+        while True:
+            try:
+                ui_calls.get_nowait()()
+            except queue.Empty:
+                break
+        root.after(100, pump)
+
+    window: Dict[str, Any] = {}
+
+    def refresh_window() -> None:
+        w = window.get("vars")
+        if w and window["top"].winfo_exists():
+            w["status"].set(f"{client.status}   ({client.commands_handled} commands)")
+            w["worker"].set(client.worker_url or "-")
+
+    def show_window() -> None:
+        if window.get("top") is not None and window["top"].winfo_exists():
+            window["top"].deiconify()
+            window["top"].lift()
+            return
+        cfg = client.cfg
+        top = tk.Toplevel(root)
+        top.title("ScreenMCP (open-source Python client)")
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=12)
+        frm.grid()
+        v = {
+            "status": tk.StringVar(), "worker": tk.StringVar(),
+            "token": tk.StringVar(value=cfg.token), "name": tk.StringVar(value=cfg.effective_device_name()),
+            "api_url": tk.StringVar(value=cfg.api_url),
+            "oss": tk.BooleanVar(value=bool(cfg.opensource_server_enabled)),
+            "oss_user": tk.StringVar(value=cfg.opensource_user_id),
+            "oss_url": tk.StringVar(value=cfg.opensource_api_url),
+        }
+        row = 0
+
+        def label(text, value):
+            """value: a StringVar (live) or a plain string (static)."""
+            nonlocal row
+            ttk.Label(frm, text=text).grid(row=row, column=0, sticky="w", pady=2)
+            kw = {"textvariable": value} if isinstance(value, tk.StringVar) else {"text": value}
+            ttk.Label(frm, **kw).grid(row=row, column=1, sticky="w")
+            row += 1
+
+        def entry(text, var, **kw):
+            nonlocal row
+            ttk.Label(frm, text=text).grid(row=row, column=0, sticky="w", pady=2)
+            e = ttk.Entry(frm, textvariable=var, width=46, **kw)
+            e.grid(row=row, column=1, sticky="we")
+            row += 1
+            return e
+
+        label("Status:", v["status"])
+        label("Worker:", v["worker"])
+        label("Device ID:", cfg.device_id)
+        if cfg.email:
+            label("Signed in as:", cfg.email)
+        ttk.Separator(frm).grid(row=row, column=0, columnspan=2, sticky="we", pady=8)
+        row += 1
+        entry("API key:", v["token"], show="•")
+        entry("Device name:", v["name"])
+        entry("API server:", v["api_url"])
+        ttk.Checkbutton(frm, text="Open Source Server", variable=v["oss"]).grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        row += 1
+        oss_entries = [entry("User ID:", v["oss_user"]), entry("API Server URL:", v["oss_url"])]
+
+        def sync_oss(*_):
+            for e in oss_entries:
+                e.configure(state="normal" if v["oss"].get() else "disabled")
+        v["oss"].trace_add("write", sync_oss)
+        sync_oss()
+
+        def save():
+            cfg.set(token=v["token"].get().strip(), device_name=v["name"].get().strip(),
+                    api_url=v["api_url"].get().strip() or DEFAULT_API_URL,
+                    opensource_server_enabled=bool(v["oss"].get()),
+                    opensource_user_id=v["oss_user"].get().strip(),
+                    opensource_api_url=v["oss_url"].get().strip())
+            cfg.save()
+            threading.Thread(target=lambda: (try_register(quiet=True), client.restart(cfg)), daemon=True).start()
+
+        def try_register(quiet=False):
+            try:
+                register_device(client.cfg)
+                if not quiet:
+                    on_ui(lambda: messagebox.showinfo("ScreenMCP", "Device registered.", parent=top))
+            except Exception as e:
+                msg = str(e)
+                on_ui(lambda: messagebox.showerror("ScreenMCP", f"Register failed:\n{msg}", parent=top))
+
+        def sign_in():
+            def done(ok, email):
+                if ok:
+                    on_ui(lambda: (v["token"].set(client.cfg.token),
+                                   messagebox.showinfo("ScreenMCP", f"Signed in {email}", parent=top)))
+                    try_register(quiet=True)
+                    client.restart()
+            browser_sign_in(client.cfg, on_done=done)
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=row, column=0, columnspan=2, pady=(10, 0), sticky="e")
+        for text, fn in (("Sign in with browser", sign_in),
+                         ("Register", lambda: threading.Thread(target=try_register, daemon=True).start()),
+                         ("Connect", lambda: client.connect()),
+                         ("Disconnect", client.disconnect),
+                         ("Save", save),
+                         ("Quit", lambda: quit_app(window.get("icon")))):
+            ttk.Button(btns, text=text, command=fn).pack(side="left", padx=2)
+        top.protocol("WM_DELETE_WINDOW", top.withdraw)  # closing hides; quit from the tray
+        window.update(top=top, vars=v)
+        refresh_window()
+
+    def quit_app(icon=None, _item=None) -> None:
+        client.stop()
+        if icon is not None:
+            icon.stop()
+        on_ui(root.destroy)
+
+    menu = pystray.Menu(
+        pystray.MenuItem(lambda _i: f"Status: {client.status}", None, enabled=False),
+        pystray.MenuItem(lambda _i: f"Device: {client.cfg.effective_device_name()}", None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open ScreenMCP...", lambda *_: on_ui(show_window), default=True),
+        pystray.MenuItem("Connect", lambda *_: client.connect()),
+        pystray.MenuItem("Disconnect", lambda *_: client.disconnect()),
+        pystray.MenuItem("Open config folder", lambda *_: webbrowser.open(client.cfg.path.parent.as_uri())),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit", quit_app),
+    )
+    icon = pystray.Icon("screenmcp", make_icon_image(client.status), "ScreenMCP", menu)
+
+    def on_status(status: str) -> None:
+        icon.icon = make_icon_image(status)
+        icon.title = f"ScreenMCP - {status}"
+        try:
+            icon.update_menu()
+        except Exception:
+            pass
+        on_ui(refresh_window)
+
+    window["icon"] = icon
+    client.on_status = on_status
+    icon.run_detached()
+    client.start()
+    if not client.cfg.is_ready():
+        on_ui(show_window)
+    root.after(100, pump)
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        quit_app(icon)
+
+
+# === MAIN ====================================================================
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="screenmcp-desktop",
+        description="Open-source ScreenMCP desktop client: lets your ScreenMCP account control this computer.")
+    p.add_argument("--gui", action="store_true", help="show a tray icon and settings window")
+    p.add_argument("--api-key", help="ScreenMCP API key (pk_...); saved to the config file")
+    p.add_argument("--api-url", help=f"API server URL (default {DEFAULT_API_URL})")
+    p.add_argument("--worker-url", help="connect straight to this worker, skipping discovery")
+    p.add_argument("--device-name", help="name shown in the dashboard (default: hostname)")
+    p.add_argument("--opensource-user-id", help="self-hosted mcp-server user.id (enables open-source mode)")
+    p.add_argument("--opensource-api-url", help="self-hosted mcp-server URL (enables open-source mode)")
+    p.add_argument("--config", type=Path, help="config file path (default: shared with the compiled client)")
+    p.add_argument("--login", action="store_true", help="sign in with Google in the browser to get an API key")
+    p.add_argument("--no-register", action="store_true", help="don't register the device on startup")
+    p.add_argument("--unregister", action="store_true", help="unregister this device and exit")
+    p.add_argument("--show-config", action="store_true", help="print config path, device id and mode, then exit")
+    p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    p.add_argument("--version", action="version", version=f"screenmcp-desktop {VERSION}")
+    return p
+
+
+def setup_logging(verbose: bool) -> None:
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    h = logging.StreamHandler(sys.stderr)
+    h.setFormatter(fmt)
+    root.addHandler(h)
+    try:
+        config_dir().mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(config_dir() / "screenmcp-python.log", encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError:
+        pass
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+
+def apply_args(cfg: Config, args: argparse.Namespace) -> bool:
+    """Copy CLI overrides into the config. Returns True if anything changed."""
+    changes: Dict[str, Any] = {}
+    if args.api_key:
+        changes.update(token=args.api_key.strip(), opensource_server_enabled=False)
+    if args.api_url:
+        changes["api_url"] = args.api_url
+    if args.worker_url:
+        changes["worker_url"] = args.worker_url
+    if args.device_name:
+        changes["device_name"] = args.device_name
+    if args.opensource_user_id:
+        changes.update(opensource_user_id=args.opensource_user_id, opensource_server_enabled=True)
+    if args.opensource_api_url:
+        changes.update(opensource_api_url=args.opensource_api_url, opensource_server_enabled=True)
+    if changes:
+        cfg.set(**changes)
+    return bool(changes)
+
+
+def main(argv: Optional[list] = None) -> int:
+    args = build_parser().parse_args(argv)
+    setup_logging(args.verbose)
+    cfg = Config.load(args.config)
+    if apply_args(cfg, args):
+        cfg.save()
+
+    if args.show_config:
+        mode = "open-source" if cfg.opensource else "cloud"
+        print(f"config: {cfg.path}\ndevice_id: {cfg.device_id}\nname: {cfg.effective_device_name()}\n"
+              f"mode: {mode}\napi: {cfg.effective_api_url()}\nready: {cfg.is_ready()}")
+        return 0
+
+    if args.login:
+        browser_sign_in(cfg).join()
+        if not cfg.token:
+            log.error("sign-in did not complete")
+            return 1
+
+    if args.unregister:
+        try:
+            unregister_device(cfg)
+            log.info("device %s unregistered", cfg.device_id)
+            return 0
+        except ApiError as e:
+            log.error("%s", e)
+            return 1
+
+    if cfg.is_ready() and not args.no_register:
+        try:
+            info = register_device(cfg)
+            log.info("registered device %s as #%s (%s)", cfg.device_id,
+                     info.get("device_number", "?"), cfg.effective_device_name())
+        except ApiError as e:
+            log.warning("device registration failed: %s", e)
+
+    client = DeviceClient(cfg)
+    if args.gui:
+        run_gui(client)
+        return 0
+
+    if not cfg.is_ready():
+        log.error("no API key configured. Run with --api-key pk_... or --login (config: %s)", cfg.path)
+        return 2
+    client.start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        log.info("shutting down")
+        client.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

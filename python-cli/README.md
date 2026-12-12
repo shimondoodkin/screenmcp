@@ -1,4 +1,4 @@
-# ScreenMCP — Python CLI (Standalone Local stdio MCP)
+# ScreenMCP — Python CLI and open-source desktop client
 
 A single-file MCP server that controls **this** computer's desktop directly over
 stdio. No worker, no relay, no auth, no network. Windows, macOS, Linux.
@@ -72,6 +72,50 @@ report `unsupported`.
 - `ui_tree` — not implemented (out of scope).
 - `elevate` — returns `unsupported` (cannot re-launch a live stdio process elevated).
 - `camera` / `play_audio` — require the optional `[camera]` / `[audio]` extras.
+
+## Cloud client: `screenmcp_desktop.py` (open-source alternative to the compiled app)
+
+`screenmcp_desktop.py` connects this computer to your ScreenMCP account (or a
+self-hosted `mcp-server`) so Claude can control it remotely, exactly like the
+compiled Windows/macOS/Linux tray app, but as readable Python. It speaks the same
+protocol and command set and reuses this CLI's handlers for the actual control.
+
+    pip install -e ".[gui]"          # gui extra = tray icon (pystray); tkinter ships with Python
+    screenmcp-desktop --api-key pk_...                # headless; key is saved for next time
+    screenmcp-desktop --gui                           # tray icon + settings window
+    screenmcp-desktop --login                         # get a key via Google sign-in in the browser
+
+Or without installing: `python screenmcp_desktop.py --api-key pk_...`
+
+What it does on start:
+
+1. Registers the device (`POST /api/devices/register`, idempotent) so it shows up in
+   `list_devices`. Skip with `--no-register`; remove with `--unregister`.
+2. Opens a WebSocket to the relay worker found by `POST /api/discover`, authenticates
+   as `role: "phone"`, and keeps it open with backoff reconnects.
+3. Listens on the worker's `/events` SSE stream for `connect` events aimed at this
+   device and reconnects to the worker named there.
+4. For each command: sends `{"ack": id}`, runs it, replies `{id, status, result|error}`.
+
+Self-hosted (open-source server) mode, matching the other clients' settings:
+
+    screenmcp-desktop --opensource-user-id local-user --opensource-api-url http://myserver:3000
+
+In this mode it only connects when the server sends an SSE `connect` event.
+
+Config is **shared with the compiled client**: `config.toml` under
+`%APPDATA%\screenmcp\` (Windows), `~/Library/Application Support/screenmcp/` (macOS) or
+`~/.config/screenmcp/` (Linux). Running both at once with the same config means two
+connections for one device ID; the worker keeps the newest. Use `--config other.toml`
+to run them side by side as separate devices. `--show-config` prints the path, device
+ID and mode. Logs go to stderr and `screenmcp-python.log` next to the config.
+
+GUI notes: on Linux the tray needs a system tray (AppIndicator via `python3-gi`, or an
+X11 tray); with the plain X11 backend there is no tray menu, so clicking the icon opens
+the window, which has Connect/Disconnect/Quit. Install `python3-tk` if tkinter is missing.
+
+Not implemented yet compared to the compiled client: `ui_tree` (returns an error), the
+local-mode HTTP server, and MP3 in `play_audio` (WAV only).
 
 ## Tests
 
