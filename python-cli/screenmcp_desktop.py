@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -382,6 +383,8 @@ class DeviceClient:
         self.status = DISCONNECTED
         self.worker_url = ""
         self.commands_handled = 0
+        self.last_ack = 0                 # highest command id acked; sent on reconnect
+        self._recent = OrderedDict()      # (id, cmd, params) -> response, for replay dedupe
         self._lock = threading.Lock()
         self._gen = 0                     # bumps on every connect/disconnect; stale threads exit
         self._ws = None
@@ -503,7 +506,7 @@ class DeviceClient:
             "user_id": self.cfg.effective_token(),
             "role": "phone",
             "device_id": self.cfg.device_id,
-            "last_ack": 0,
+            "last_ack": self.last_ack,
         }))
         deadline = time.monotonic() + self.AUTH_TIMEOUT
         while True:
@@ -536,13 +539,40 @@ class DeviceClient:
                 last_ping = time.monotonic()
                 continue
             if "id" in msg and "cmd" in msg:
-                cmd_id, cmd = msg["id"], msg["cmd"]
-                log.info("command id=%s cmd=%s", cmd_id, cmd)
-                ws.send(json.dumps({"ack": cmd_id}))
-                resp = self.runner.execute(cmd_id, cmd, msg.get("params"))
-                ws.send(json.dumps(resp))
-                self.commands_handled += 1
+                ws.send(json.dumps({"ack": msg["id"]}))  # ack first, like the other clients
+                ws.send(json.dumps(self.handle_command(msg)))
                 last_ping = time.monotonic()
+
+    RECENT_COMMANDS = 64
+    MAX_CACHED_RESPONSE = 64 * 1024  # big results come from read-only commands; re-running is harmless
+
+    def handle_command(self, msg: dict) -> dict:
+        """Run one command and return its response.
+
+        A worker replays commands it thinks are unacked when the phone reconnects, so the
+        same command can arrive twice. Running a click or type twice is harmful, so a
+        command whose id, name and params match one we already ran is not run again: we
+        return the earlier response instead. Matching on name+params (not just id) keeps a
+        restarted worker that reuses ids from having new commands dropped."""
+        cmd_id, cmd, params = msg["id"], msg["cmd"], msg.get("params")
+        key = (cmd_id, cmd, json.dumps(params, sort_keys=True))
+        with self._lock:
+            cached = self._recent.get(key)
+        if cached is not None:
+            log.info("command id=%s cmd=%s already ran, resending its result", cmd_id, cmd)
+            return cached
+        log.info("command id=%s cmd=%s", cmd_id, cmd)
+        resp = self.runner.execute(cmd_id, cmd, params)
+        with self._lock:
+            if len(json.dumps(resp)) <= self.MAX_CACHED_RESPONSE:
+                self._recent[key] = resp
+            while len(self._recent) > self.RECENT_COMMANDS:
+                self._recent.popitem(last=False)
+            if isinstance(cmd_id, int):
+                # A lower id we haven't seen means the worker restarted and its ids reset.
+                self.last_ack = cmd_id if cmd_id < self.last_ack else max(self.last_ack, cmd_id)
+        self.commands_handled += 1
+        return resp
 
     # -- SSE ------------------------------------------------------------------
     def _start_sse(self) -> None:
@@ -846,6 +876,28 @@ def run_gui(client: DeviceClient) -> None:
 
 
 # === MAIN ====================================================================
+def acquire_instance_lock(cfg: Config):
+    """Hold an exclusive lock next to the config file for the life of the process.
+    Two clients with one config share a device ID; each SSE wake-up would make them take
+    the connection from each other and both may run the same command. Returns the open
+    lock file, or None if another instance holds it."""
+    path = cfg.path.with_name(cfg.path.name + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        if cli.IS_WIN:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="screenmcp-desktop",
@@ -869,6 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def setup_logging(verbose: bool) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+    file_fmt = logging.Formatter(f"%(asctime)s [{os.getpid()}] %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     h = logging.StreamHandler(sys.stderr)
@@ -877,7 +930,7 @@ def setup_logging(verbose: bool) -> None:
     try:
         config_dir().mkdir(parents=True, exist_ok=True)
         fh = logging.FileHandler(config_dir() / "screenmcp-python.log", encoding="utf-8")
-        fh.setFormatter(fmt)
+        fh.setFormatter(file_fmt)
         root.addHandler(fh)
     except OSError:
         pass
@@ -932,11 +985,18 @@ def main(argv: Optional[list] = None) -> int:
             log.error("%s", e)
             return 1
 
+    lock = acquire_instance_lock(cfg)
+    if lock is None:
+        log.error("another screenmcp-desktop is already running with %s (device %s). "
+                  "Stop it, or use --config other.toml to run a second device.", cfg.path, cfg.device_id)
+        return 3
+
     if cfg.is_ready() and not args.no_register:
         try:
             info = register_device(cfg)
-            log.info("registered device %s as #%s (%s)", cfg.device_id,
-                     info.get("device_number", "?"), cfg.effective_device_name())
+            number = info.get("device_number")
+            log.info("registered device %s%s (%s)", cfg.device_id,
+                     f" as #{number}" if number is not None else "", cfg.effective_device_name())
         except ApiError as e:
             log.warning("device registration failed: %s", e)
 

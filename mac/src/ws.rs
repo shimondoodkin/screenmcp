@@ -289,7 +289,7 @@ async fn run_connection(
         "user_id": config.effective_token(),
         "role": "phone",
         "device_id": config.device_id,
-        "last_ack": 0
+        "last_ack": crate::replay::last_ack()
     });
 
     if let Err(e) = ws_tx
@@ -390,6 +390,17 @@ async fn run_connection(
                                     break;
                                 }
 
+                                // Don't run a replayed command twice; resend its earlier result.
+                                let replay_key = crate::replay::key(id, &cmd, v.get("params"));
+                                if let Some(cached) = crate::replay::cached_response(&replay_key) {
+                                    info!("command id={id} cmd={cmd} already ran, resending its result");
+                                    if let Err(e) = ws_tx.send(Message::Text(cached.to_string().into())).await {
+                                        warn!("failed to send response: {e}");
+                                        break;
+                                    }
+                                    continue;
+                                }
+
                                 // Execute command in a blocking thread (some commands do I/O)
                                 let params = v.get("params").cloned();
                                 let config_clone = config.clone();
@@ -410,6 +421,7 @@ async fn run_connection(
                                     })
                                 });
 
+                                crate::replay::record(id, replay_key, &response);
                                 let resp_str = response.to_string();
                                 if let Err(e) = ws_tx.send(Message::Text(resp_str.into())).await {
                                     warn!("failed to send response: {e}");
@@ -489,7 +501,7 @@ async fn run_connection_to_worker(
         "user_id": config.effective_token(),
         "role": "phone",
         "device_id": config.device_id,
-        "last_ack": 0
+        "last_ack": crate::replay::last_ack()
     });
 
     if let Err(e) = ws_tx
@@ -585,6 +597,17 @@ async fn run_connection_to_worker(
                                     break;
                                 }
 
+                                // Don't run a replayed command twice; resend its earlier result.
+                                let replay_key = crate::replay::key(id, &cmd, v.get("params"));
+                                if let Some(cached) = crate::replay::cached_response(&replay_key) {
+                                    info!("command id={id} cmd={cmd} already ran, resending its result");
+                                    if let Err(e) = ws_tx.send(Message::Text(cached.to_string().into())).await {
+                                        warn!("failed to send response: {e}");
+                                        break;
+                                    }
+                                    continue;
+                                }
+
                                 let params = v.get("params").cloned();
                                 let config_clone = config.clone();
                                 let response = tokio::task::spawn_blocking(move || {
@@ -599,6 +622,7 @@ async fn run_connection_to_worker(
                                     })
                                 });
 
+                                crate::replay::record(id, replay_key, &response);
                                 let resp_str = response.to_string();
                                 if let Err(e) = ws_tx.send(Message::Text(resp_str.into())).await {
                                     warn!("failed to send response: {e}");
