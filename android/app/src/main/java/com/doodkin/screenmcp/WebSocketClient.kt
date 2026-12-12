@@ -31,6 +31,8 @@ class WebSocketClient(
         private const val TAG = "WebSocketClient"
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
         private const val MAX_RECONNECT_ATTEMPTS = 10
+        private const val RECENT_COMMANDS = 64
+        private const val MAX_CACHED_RESPONSE = 64 * 1024
         const val DEFAULT_SCALE_WIDTH = 1456.0
         const val DEFAULT_SCALE_HEIGHT = 819.0
     }
@@ -51,6 +53,17 @@ class WebSocketClient(
     private val isConnected = AtomicBoolean(false)
     private val isConnecting = AtomicBoolean(false)
     private val shouldReconnect = AtomicBoolean(false)
+
+    // Replay protection. The worker replays commands it thinks are unacked when the phone
+    // reconnects, so one command can arrive twice; running a tap or text input twice is
+    // harmful. We remember recent commands by (id, cmd, params): a repeat gets the earlier
+    // response (or is dropped while the first run is still in flight) instead of running
+    // again. lastAck is sent on reconnect so the worker can skip replays in the first place.
+    // Same logic as the desktop clients (replay.rs) and python-cli/screenmcp_desktop.py.
+    @Volatile private var lastAck = 0L
+    private val replayLock = Any()
+    private val inFlightKeys = HashMap<Long, String>()            // command id -> replay key
+    private val recentResponses = LinkedHashMap<String, String?>() // replay key -> response (null = running)
     private var reconnectAttempt = 0
     private val handler = Handler(Looper.getMainLooper())
     /** Monotonic generation counter — stale callbacks compare against this to bail out */
@@ -210,7 +223,7 @@ class WebSocketClient(
                     put("type", "auth")
                     put("user_id", wsToken)
                     put("role", "phone")
-                    put("last_ack", 0)
+                    put("last_ack", lastAck)
                     deviceId?.let { put("device_id", it) }
                 }
                 ws.send(auth.toString())
@@ -278,7 +291,9 @@ class WebSocketClient(
                 }
                 else -> {
                     if (json.has("id") && json.has("cmd")) {
-                        executeCommand(ws, json)
+                        val id = json.getLong("id")
+                        ws.send(JSONObject().put("ack", id).toString())
+                        if (beginCommand(ws, id, json)) executeCommand(ws, json)
                     }
                 }
             }
@@ -845,6 +860,32 @@ class WebSocketClient(
         }
     }
 
+    /** Returns true if the command should run; false if it is a replay of one already seen. */
+    private fun beginCommand(ws: WebSocket, id: Long, json: JSONObject): Boolean {
+        val key = "$id\u0000${json.getString("cmd")}\u0000${json.optJSONObject("params")?.toString() ?: ""}"
+        synchronized(replayLock) {
+            if (recentResponses.containsKey(key)) {
+                val cached = recentResponses[key]
+                if (cached != null) {
+                    tlog("command id=$id already ran, resending its result")
+                    ws.send(cached)
+                } else {
+                    tlog("command id=$id is already running, ignoring the replay")
+                }
+                return false
+            }
+            recentResponses[key] = null
+            inFlightKeys[id] = key
+            while (recentResponses.size > RECENT_COMMANDS) {
+                val oldest = recentResponses.keys.first()
+                recentResponses.remove(oldest)
+            }
+            // A lower id we have not seen means the worker restarted and its ids reset.
+            lastAck = if (id < lastAck) id else maxOf(lastAck, id)
+        }
+        return true
+    }
+
     private fun sendResponse(
         ws: WebSocket, id: Long, status: String,
         result: JSONObject? = null, error: String? = null
@@ -855,7 +896,16 @@ class WebSocketClient(
             if (result != null) put("result", result)
             if (error != null) put("error", error)
         }
-        ws.send(response.toString())
+        val text = response.toString()
+        synchronized(replayLock) {
+            inFlightKeys.remove(id)?.let { key ->
+                // Big results (screenshots, trees) come from read-only commands: re-running
+                // those on a replay is harmless, so don't hold megabytes in memory for them.
+                if (text.length > MAX_CACHED_RESPONSE) recentResponses.remove(key)
+                else if (recentResponses.containsKey(key)) recentResponses[key] = text
+            }
+        }
+        ws.send(text)
     }
 
     private fun scheduleReconnect() {

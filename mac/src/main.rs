@@ -6,6 +6,7 @@ mod local_server;
 mod login_window;
 mod overlay;
 mod provider_sizing;
+mod replay;
 mod test_window;
 mod tray;
 mod ws;

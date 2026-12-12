@@ -8,6 +8,7 @@ mod local_server;
 mod login_window;
 mod overlay;
 mod provider_sizing;
+mod replay;
 mod sse;
 mod test_window;
 mod tray;

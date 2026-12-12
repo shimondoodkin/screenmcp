@@ -544,6 +544,7 @@ class DeviceClient:
                 last_ping = time.monotonic()
 
     RECENT_COMMANDS = 64
+    MAX_CACHED_RESPONSE = 64 * 1024  # big results come from read-only commands; re-running is harmless
 
     def handle_command(self, msg: dict) -> dict:
         """Run one command and return its response.
@@ -563,7 +564,8 @@ class DeviceClient:
         log.info("command id=%s cmd=%s", cmd_id, cmd)
         resp = self.runner.execute(cmd_id, cmd, params)
         with self._lock:
-            self._recent[key] = resp
+            if len(json.dumps(resp)) <= self.MAX_CACHED_RESPONSE:
+                self._recent[key] = resp
             while len(self._recent) > self.RECENT_COMMANDS:
                 self._recent.popitem(last=False)
             if isinstance(cmd_id, int):
