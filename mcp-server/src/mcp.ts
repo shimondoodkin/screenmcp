@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { ScreenMCPClient, DeviceConnection } from '@screenmcp/sdk';
 import { Config } from './lib/config.js';
 import { resolveModel, applyModelDefault } from './model.js';
+import { resultContent } from './content.js';
 import { z } from 'zod';
 
 // Documented model param for the screenshot-family tool schemas (input commands accept
@@ -573,9 +574,7 @@ export function createMcpHandler(
             const { device_id: _, ...rest } = params;
             const phoneParams = applyModelDefault(tool.name, rest, model);
             const result = await tool.handler(p, phoneParams);
-            return {
-              content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
-            };
+            return { content: resultContent(result) };
           } catch (error) {
             return {
               content: [{ type: 'text' as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
