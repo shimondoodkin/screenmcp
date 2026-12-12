@@ -7,17 +7,13 @@ EXPECTED = {
     "press_key", "hold_key", "release_key", "hotkey", "get_text", "select_all",
     "copy", "paste", "get_clipboard", "set_clipboard", "list_windows",
     "focus_window", "back", "home", "recents", "elevate",
-    "is_elevated", "camera", "list_cameras", "play_audio",
+    "is_elevated", "camera", "list_cameras", "play_audio", "ui_tree",
 }
 
 
 def test_every_expected_command_is_registered():
     missing = EXPECTED - set(app.TOOLS)
     assert not missing, f"missing tools: {missing}"
-
-
-def test_ui_tree_is_not_registered():
-    assert "ui_tree" not in app.TOOLS
 
 
 def test_every_tool_has_description_schema_and_callable_handler():

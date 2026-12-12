@@ -677,7 +677,475 @@ def cmd_camera(args):
         cap.release()
 
 
-def cmd_play_audio(args):
+# === UI TREE ===
+# Port of windows/src/ui_tree.rs. The walk, filters and node shape are platform-neutral
+# and run over a small element adapter; Windows supplies a UI Automation adapter, and
+# macOS/Linux return the top-level window list like the compiled clients do.
+import re as _re
+
+_UIA_TYPES = {
+    50000: "Button", 50001: "Calendar", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit",
+    50005: "Hyperlink", 50006: "Image", 50007: "ListItem", 50008: "List", 50009: "Menu",
+    50010: "MenuBar", 50011: "MenuItem", 50012: "ProgressBar", 50013: "RadioButton",
+    50014: "ScrollBar", 50015: "Slider", 50016: "Spinner", 50017: "StatusBar", 50018: "Tab",
+    50019: "TabItem", 50020: "Text", 50021: "ToolBar", 50022: "ToolTip", 50023: "Tree",
+    50024: "TreeItem", 50025: "Custom", 50026: "Group", 50027: "Thumb", 50028: "DataGrid",
+    50029: "DataItem", 50030: "Document", 50031: "SplitButton", 50032: "Window", 50033: "Pane",
+    50034: "Header", 50035: "HeaderItem", 50036: "Table", 50037: "TitleBar", 50038: "Separator",
+    50039: "SemanticZoom", 50040: "AppBar",
+}
+
+_NESTED_FIELDS = ["text", "value", "controlType", "className", "resourceId", "contentDescription",
+                  "bounds", "enabled", "clickable", "editable", "scrollable", "checked", "focused", "hwnd"]
+_FLAT_FIELDS = ["controlType", "text", "cx", "cy", "hwnd", "path"]
+_ALL_FIELDS = set(_NESTED_FIELDS) | {"cx", "cy", "path"}
+
+
+class UiTreeError(ValueError):
+    pass
+
+
+def parse_ui_tree_opts(args):
+    """Validate ui_tree params (same rules and messages as parse_ui_tree_opts in Rust)."""
+    o = {"window": None, "region": None, "region_mode": "inside", "types": None,
+         "text_match": None, "max_depth": 10, "format": "nested", "fields": None}
+    w = args.get("window")
+    if w is not None:
+        if isinstance(w, bool) or not isinstance(w, (str, int)):
+            raise UiTreeError("window: must be string (title) or number (hwnd)")
+        if isinstance(w, str):
+            if not w:
+                raise UiTreeError("window: empty string")
+            o["window"] = ("title", w.lower())
+        else:
+            if w < 0:
+                raise UiTreeError("window: hwnd must be a non-negative integer")
+            o["window"] = ("hwnd", w)
+    r = args.get("region")
+    if r is not None:
+        if not isinstance(r, dict):
+            raise UiTreeError("region: must be an object")
+        vals = []
+        for k in ("min_x", "min_y", "max_x", "max_y"):
+            if not isinstance(r.get(k), (int, float)) or isinstance(r.get(k), bool):
+                raise UiTreeError(f"region.{k}: missing or not an integer")
+            vals.append(int(r[k]))
+        if vals[2] <= vals[0] or vals[3] <= vals[1]:
+            raise UiTreeError("region: max_x/max_y must be greater than min_x/min_y")
+        o["region"] = vals
+    if "region_mode" in args:
+        if args["region_mode"] not in ("inside", "intersect"):
+            raise UiTreeError("region_mode: must be 'inside' or 'intersect'")
+        o["region_mode"] = args["region_mode"]
+    t = args.get("types")
+    if t is not None:
+        if not isinstance(t, list) or not all(isinstance(x, str) for x in t):
+            raise UiTreeError("types: must be an array of strings")
+        o["types"] = [x.lower() for x in t] or None
+    tm = args.get("text_match")
+    if tm is not None:
+        if not isinstance(tm, str):
+            raise UiTreeError("text_match: must be a string")
+        if args.get("regex"):
+            try:
+                o["text_match"] = ("regex", _re.compile(tm))
+            except _re.error as e:
+                raise UiTreeError(f"text_match: invalid regex: {e}")
+        else:
+            o["text_match"] = ("substr", tm.lower())
+    if "max_depth" in args:
+        d = args["max_depth"]
+        if not isinstance(d, int) or isinstance(d, bool):
+            raise UiTreeError("max_depth: must be an integer")
+        if d < 1:
+            raise UiTreeError("max_depth: must be >= 1")
+        o["max_depth"] = d
+    if "format" in args:
+        if args["format"] not in ("nested", "flat"):
+            raise UiTreeError("format: must be 'nested' or 'flat'")
+        o["format"] = args["format"]
+    f = args.get("fields")
+    if f is not None:
+        if not isinstance(f, list) or not all(isinstance(x, str) for x in f):
+            raise UiTreeError("fields: must be an array of strings")
+        for x in f:
+            if x not in _ALL_FIELDS:
+                raise UiTreeError(f"fields: unknown field '{x}'")
+        o["fields"] = f
+    return o
+
+
+def _passes_filter(o, ctype, text, b):
+    if o["types"] and ctype.lower() not in o["types"]:
+        return False
+    tm = o["text_match"]
+    if tm:
+        if tm[0] == "substr" and tm[1] not in text.lower():
+            return False
+        if tm[0] == "regex" and not tm[1].search(text):
+            return False
+    r = o["region"]
+    if r:
+        if b is None:
+            return False
+        if o["region_mode"] == "inside":
+            if not (b[0] >= r[0] and b[1] >= r[1] and b[2] <= r[2] and b[3] <= r[3]):
+                return False
+        elif b[2] <= r[0] or b[0] >= r[2] or b[3] <= r[1] or b[1] >= r[3]:
+            return False
+    return True
+
+
+def build_ui_node(raw, o):
+    """Sparse node dict from raw element properties (same shape as build_node_value)."""
+    fields = o["fields"] or (_FLAT_FIELDS if o["format"] == "flat" else _NESTED_FIELDS)
+    want = set(fields)
+    out = {}
+    b = raw.get("bounds")
+    if "text" in want and raw.get("text"):
+        out["text"] = raw["text"]
+    if "value" in want and raw.get("editable") and raw.get("value"):
+        out["value"] = raw["value"]
+    out["controlType"] = raw.get("controlType", "Unknown")
+    for key, field in (("className", "className"), ("resourceId", "resourceId"),
+                       ("contentDescription", "contentDescription")):
+        if field in want and raw.get(key):
+            out[key] = raw[key]
+    if "bounds" in want:
+        l, t, r_, bt = b if b else (0, 0, 0, 0)
+        out["bounds"] = {"left": l, "top": t, "right": r_, "bottom": bt,
+                         "width": r_ - l, "height": bt - t}
+    if "cx" in want and b:
+        out["cx"] = (b[0] + b[2]) // 2
+    if "cy" in want and b:
+        out["cy"] = (b[1] + b[3]) // 2
+    if "enabled" in want and not raw.get("enabled", True):
+        out["enabled"] = False
+    for flag in ("clickable", "editable", "scrollable"):
+        if flag in want and raw.get(flag):
+            out[flag] = True
+    if "checked" in want and raw.get("checkable"):
+        out["checked"] = bool(raw.get("checked"))
+    if "focused" in want and raw.get("focusable"):
+        out["focused"] = bool(raw.get("focused"))
+    if "hwnd" in want and raw.get("hwnd"):
+        out["hwnd"] = raw["hwnd"]
+    if "path" in want:
+        out["path"] = raw.get("path", "")
+    return out
+
+
+def _enclosed(inner, outer):
+    return inner[0] >= outer[0] and inner[1] >= outer[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
+
+
+def _visible(el, viewport, sibling_rects):
+    """Shared pruning: offscreen, outside the viewport, or hidden inside an earlier sibling."""
+    if el.offscreen():
+        return False, None
+    b = el.bounds()
+    if b is not None:
+        if b[2] <= viewport[0] or b[0] >= viewport[2] or b[3] <= viewport[1] or b[1] >= viewport[3]:
+            return False, b
+        if any(_enclosed(b, sr) for sr in sibling_rects):
+            return False, b
+    return True, b
+
+
+def _walk_nested(el, depth, o, sibling_rects, viewport, ancestors):
+    ok, b = _visible(el, viewport, sibling_rects)
+    if not ok:
+        return None
+    name, aid, ctype = el.name(), el.automation_id(), el.control_type()
+    kids = []
+    if depth < o["max_depth"]:
+        ancestors.append(name or ctype)
+        child_rects = []
+        for c in el.children():
+            node = _walk_nested(c, depth + 1, o, child_rects, viewport, ancestors)
+            if node is not None:
+                kids.append(node)
+        ancestors.pop()
+    real_bounds = b is not None and b[2] > b[0] and b[3] > b[1]
+    if not kids and not name and not aid:
+        return None
+    if not real_bounds and not kids:
+        return None
+    if not _passes_filter(o, ctype, name, b) and not kids:
+        return None
+    node = build_ui_node(el.raw(ctype, name, aid, b, " / ".join(ancestors)), o)
+    if kids:
+        node["children"] = kids
+    if real_bounds:
+        sibling_rects.append(b)
+    return node
+
+
+def _walk_flat(el, depth, o, sibling_rects, viewport, ancestors, out):
+    ok, b = _visible(el, viewport, sibling_rects)
+    if not ok:
+        return
+    name, aid, ctype = el.name(), el.automation_id(), el.control_type()
+    emitted_self = _passes_filter(o, ctype, name, b) and bool(name or aid)
+    if emitted_self:
+        out.append(build_ui_node(el.raw(ctype, name, aid, b, " / ".join(ancestors)), o))
+    before = len(out)
+    if depth < o["max_depth"]:
+        ancestors.append(name or ctype)
+        child_rects = []
+        for c in el.children():
+            _walk_flat(c, depth + 1, o, child_rects, viewport, ancestors, out)
+        ancestors.pop()
+    if (emitted_self or len(out) > before) and b is not None and b[2] > b[0] and b[3] > b[1]:
+        sibling_rects.append(b)
+
+
+def walk_ui_tree(top_level, o, viewport):
+    """top_level: iterable of adapter elements (the desktop's children)."""
+    wsel = o["window"]
+    tops = []
+    for el in top_level:
+        if wsel and wsel[0] == "title" and wsel[1] not in el.name().lower():
+            continue
+        if wsel and wsel[0] == "hwnd" and el.hwnd() != wsel[1]:
+            continue
+        tops.append(el)
+    rects = []
+    if o["format"] == "flat":
+        flat = []
+        for el in tops:
+            _walk_flat(el, 1, o, rects, viewport, [], flat)
+        return {"nodes": flat}
+    tree = []
+    for el in tops:
+        node = _walk_nested(el, 1, o, rects, viewport, [])
+        if node is not None:
+            tree.append(node)
+    return {"tree": tree}
+
+
+class _UiaElement:
+    """UI Automation element adapter (Windows, via comtypes)."""
+
+    def __init__(self, el, walker, uia):
+        self.el, self.walker, self.uia = el, walker, uia
+
+    def _get(self, attr, default):
+        try:
+            return getattr(self.el, attr)
+        except Exception:
+            return default
+
+    def offscreen(self):
+        return bool(self._get("CurrentIsOffscreen", False))
+
+    def bounds(self):
+        r = self._get("CurrentBoundingRectangle", None)
+        return None if r is None else [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+
+    def name(self):
+        return self._get("CurrentName", "") or ""
+
+    def automation_id(self):
+        return self._get("CurrentAutomationId", "") or ""
+
+    def control_type(self):
+        return _UIA_TYPES.get(self._get("CurrentControlType", 0), "Unknown")
+
+    def hwnd(self):
+        h = self._get("CurrentNativeWindowHandle", 0)
+        return int(h or 0)
+
+    def children(self):
+        try:
+            c = self.walker.GetFirstChildElement(self.el)
+        except Exception:
+            return
+        while c:
+            yield _UiaElement(c, self.walker, self.uia)
+            try:
+                c = self.walker.GetNextSiblingElement(c)
+            except Exception:
+                return
+
+    def _pattern(self, pid, iface):
+        try:
+            p = self.el.GetCurrentPattern(pid)
+            if not p:
+                return None
+            return p.QueryInterface(iface) if iface is not None else p
+        except Exception:
+            return None
+
+    def raw(self, ctype, name, aid, b, path):
+        u = self.uia
+        focusable = bool(self._get("CurrentIsKeyboardFocusable", False))
+        vp = self._pattern(u.UIA_ValuePatternId, u.IUIAutomationValuePattern)
+        tp = self._pattern(u.UIA_TogglePatternId, u.IUIAutomationTogglePattern)
+        value = ""
+        if vp is not None:
+            try:
+                value = vp.CurrentValue or ""
+            except Exception:
+                pass
+        checked = False
+        if tp is not None:
+            try:
+                checked = tp.CurrentToggleState == u.ToggleState_On
+            except Exception:
+                pass
+        return {
+            "text": name, "value": value, "controlType": ctype,
+            "className": self._get("CurrentClassName", "") or "", "resourceId": aid,
+            "contentDescription": self._get("CurrentHelpText", "") or "", "bounds": b,
+            "enabled": bool(self._get("CurrentIsEnabled", True)),
+            "clickable": self._pattern(u.UIA_InvokePatternId, None) is not None,
+            "editable": vp is not None, "scrollable": self._pattern(u.UIA_ScrollPatternId, None) is not None,
+            "checkable": tp is not None, "checked": checked,
+            "focusable": focusable,
+            "focused": focusable and bool(self._get("CurrentHasKeyboardFocus", False)),
+            "hwnd": self.hwnd(), "path": path,
+        }
+
+
+def _ui_tree_windows(o):
+    try:
+        import comtypes
+        import comtypes.client
+    except ImportError:
+        raise UiTreeError("ui_tree on Windows needs comtypes (pip install comtypes)")
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)  # per thread; repeat calls are fine
+    except OSError:
+        pass
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
+    automation = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                                              interface=uia.IUIAutomation)
+    walker = automation.ControlViewWalker
+    root = _UiaElement(automation.GetRootElement(), walker, uia)
+    import ctypes
+    gm = ctypes.windll.user32.GetSystemMetrics
+    vx, vy, vw, vh = gm(76), gm(77), gm(78), gm(79)  # SM_[XY]VIRTUALSCREEN, SM_C[XY]VIRTUALSCREEN
+    return walk_ui_tree(root.children(), o, [vx, vy, vx + vw, vy + vh])
+
+
+def _ui_tree_window_list():
+    """macOS / Linux: top-level windows, the same data the compiled clients return."""
+    tree = []
+    for w in _win_list():
+        node = {"text": w["title"]} if w.get("title") else {}
+        node["bounds"] = {"left": w["x"], "top": w["y"], "right": w["x"] + w["width"],
+                          "bottom": w["y"] + w["height"], "width": w["width"], "height": w["height"]}
+        tree.append(node)
+    return {"tree": tree}
+
+
+def _scale_ui_value(v, sx, sy):
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if k in ("left", "right", "x", "width") and isinstance(x, (int, float)):
+                out[k] = round(x * sx, 1)
+            elif k in ("top", "bottom", "y", "height") and isinstance(x, (int, float)):
+                out[k] = round(x * sy, 1)
+            elif k == "cx" and isinstance(x, int):
+                out[k] = int(round(x * sx))
+            elif k == "cy" and isinstance(x, int):
+                out[k] = int(round(x * sy))
+            else:
+                out[k] = _scale_ui_value(x, sx, sy)
+        return out
+    if isinstance(v, list):
+        return [_scale_ui_value(x, sx, sy) for x in v]
+    return v
+
+
+def cmd_ui_tree(args):
+    o = parse_ui_tree_opts(args)
+    native = _primary_native()
+    space = resolve_space(args, native)
+    sx = space[0] / native[0] if space[0] else 1.0
+    sy = space[1] / native[1] if space[1] else 1.0
+    if o["region"] and (sx != 1.0 or sy != 1.0):
+        # region arrives in screenshot space; the tree is collected in native pixels
+        r = o["region"]
+        o["region"] = [int(r[0] / sx), int(r[1] / sy), int(round(r[2] / sx)), int(round(r[3] / sy))]
+    if IS_WIN:
+        result = _ui_tree_windows(o)
+        result["os"] = "windows"
+    else:
+        result = _ui_tree_window_list()
+        result["os"] = "mac" if IS_MAC else "linux"
+    if sx != 1.0 or sy != 1.0:
+        result = _scale_ui_value(result, sx, sy)
+    return _text_result(result)
+
+
+# === AUDIO ===
+_AUDIO_MAGIC = ((b"RIFF", "wav"), (b"ID3", "mp3"), (b"OggS", "ogg"), (b"fLaC", "flac"))
+
+
+def audio_format(data):
+    """Detect the container from magic bytes; None if unknown."""
+    for magic, ext in _AUDIO_MAGIC:
+        if data.startswith(magic):
+            return ext
+    if len(data) > 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0:
+        return "mp3"  # MPEG frame sync without an ID3 tag
+    if len(data) > 12 and data[4:8] == b"ftyp":
+        return "m4a"
+    return None
+
+
+def _play_file_windows(path, volume):
+    import ctypes
+    mci = ctypes.windll.winmm.mciSendStringW
+    buf = ctypes.create_unicode_buffer(256)
+
+    def send(cmd):
+        err = mci(cmd, buf, 256, None)
+        if err:
+            msg = ctypes.create_unicode_buffer(256)
+            ctypes.windll.winmm.mciGetErrorStringW(err, msg, 256)
+            raise RuntimeError(f"MCI: {msg.value or err}")
+
+    alias = f"smcp{_os.getpid()}"
+    send(f'open "{path}" type mpegvideo alias {alias}')
+    try:
+        send(f"setaudio {alias} volume to {int(volume * 1000)}")
+        send(f"play {alias} wait")
+    finally:
+        mci(f"close {alias}", None, 0, None)
+
+
+def _play_file_unix(path, volume):
+    import shutil
+    import subprocess
+    if IS_MAC:
+        candidates = [["afplay", "-v", f"{volume:.2f}", path]]
+    else:
+        candidates = [
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-volume", str(int(volume * 100)), path],
+            ["mpv", "--no-video", "--really-quiet", f"--volume={int(volume * 100)}", path],
+            ["paplay", f"--volume={int(volume * 65536)}", path],
+            ["mpg123", "-q", "-f", str(int(volume * 32768)), path],
+            ["aplay", "-q", path],
+        ]
+    errors = []
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0:
+            return
+        errors.append(f"{cmd[0]}: {proc.stderr.strip()[:200]}")  # e.g. aplay can't do mp3; try next
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    raise RuntimeError("no audio player found (install ffmpeg, mpv or mpg123)")
+
+
+def _play_raw_pcm(args):
+    """Legacy: raw PCM in 'audio' with sample_rate/channels/bytes_per_sample (needs simpleaudio)."""
     try:
         import simpleaudio
     except Exception:
@@ -687,6 +1155,48 @@ def cmd_play_audio(args):
                                       bytes_per_sample=args.get("bytes_per_sample", 2),
                                       sample_rate=args.get("sample_rate", 44100))
     wave_obj.play().wait_done()
+    return _ok()
+
+
+def cmd_play_audio(args):
+    """Play a base64 audio file (WAV, MP3, OGG, FLAC, M4A) from 'audio_data', with optional
+    volume 0..1. Same params as the compiled clients; 'audio' is accepted as an alias."""
+    raw = args.get("audio_data")
+    if raw is None and "audio" in args:
+        data = _b64.b64decode(args["audio"])
+        if audio_format(data) is None:
+            return _play_raw_pcm(args)
+    elif raw is None:
+        raise KeyError("audio_data")
+    else:
+        data = _b64.b64decode(raw)
+    if len(data) < 4:
+        return _text_result({"status": "error", "error": "audio data too short to detect format"})
+    ext = audio_format(data)
+    if ext is None:
+        return _text_result({"status": "error",
+                             "error": "unsupported audio format: expected WAV, MP3, OGG, FLAC or M4A"})
+    volume = max(0.0, min(1.0, float(args.get("volume", 1.0))))
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="screenmcp_audio_", suffix="." + ext)
+    try:
+        with _os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if IS_WIN:
+            try:
+                _play_file_windows(path, volume)
+            except RuntimeError:
+                if ext != "wav":
+                    raise
+                import winsound  # MCI unavailable: WAV still plays via winsound (no volume)
+                winsound.PlaySound(path, winsound.SND_FILENAME)
+        else:
+            _play_file_unix(path, volume)
+    finally:
+        try:
+            _os.remove(path)
+        except OSError:
+            pass
     return _ok()
 
 
@@ -794,10 +1304,26 @@ TOOLS.update({
                "inputSchema": _schema({"index": {"type": "number"}}), "handler": cmd_camera},
     "list_cameras": {"description": "List available cameras (requires [camera] extra).",
                      "inputSchema": _schema(), "handler": cmd_list_cameras},
-    "play_audio": {"description": "Play base64 WAV audio (requires [audio] extra).",
-                   "inputSchema": _schema({"audio": {"type": "string"}, "sample_rate": {"type": "number"},
-                                           "channels": {"type": "number"}, "bytes_per_sample": {"type": "number"}},
-                                          ["audio"]), "handler": cmd_play_audio},
+    "play_audio": {"description": "Play a base64 audio file (WAV, MP3, OGG, FLAC, M4A). Optional volume 0..1.",
+                   "inputSchema": _schema({"audio_data": {"type": "string", "description": "Base64 audio file"},
+                                           "volume": {"type": "number", "description": "0.0-1.0 (default 1.0)"}},
+                                          ["audio_data"]), "handler": cmd_play_audio},
+    "ui_tree": {"description": "Accessibility tree of the screen (Windows: UI Automation; macOS/Linux: "
+                               "top-level windows). Scope with window/region/types/text_match, cap "
+                               "max_depth, format nested|flat. Coordinates in screenshot space.",
+                "inputSchema": _schema({**_MAXWH,
+                                        "window": {"type": ["string", "number"],
+                                                   "description": "Title substring or hwnd (Windows)"},
+                                        "region": {"type": "object", "properties": {
+                                            "min_x": {"type": "number"}, "min_y": {"type": "number"},
+                                            "max_x": {"type": "number"}, "max_y": {"type": "number"}}},
+                                        "region_mode": {"type": "string", "enum": ["inside", "intersect"]},
+                                        "types": {"type": "array", "items": {"type": "string"}},
+                                        "text_match": {"type": "string"}, "regex": {"type": "boolean"},
+                                        "max_depth": {"type": "integer"},
+                                        "format": {"type": "string", "enum": ["nested", "flat"]},
+                                        "fields": {"type": "array", "items": {"type": "string"}}}),
+                "handler": cmd_ui_tree},
 })
 
 

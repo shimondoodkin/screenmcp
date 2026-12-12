@@ -131,7 +131,8 @@ def test_errors_are_reported_not_raised(tmp_path, fakes):
     r = _runner(tmp_path)
     assert r.execute(4, "nope", {}) == {"id": 4, "status": "error", "error": "unknown command: nope"}
     assert r.execute(5, "click", {})["error"] == "missing x"
-    assert "not implemented" in r.execute(6, "ui_tree", {})["error"]
+    assert r.execute(6, "ui_tree", {"format": "tree"})["error"] == "format: must be 'nested' or 'flat'"
+    assert r.execute(9, "play_audio", {})["error"] == "missing audio_data"
 
 
 def test_unsupported_becomes_error(tmp_path, monkeypatch):

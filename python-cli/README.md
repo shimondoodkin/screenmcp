@@ -8,7 +8,6 @@ stdio. No worker, no relay, no auth, no network. Windows, macOS, Linux.
     cd screenmcp/python-cli
     pip install -e .            # core
     pip install -e ".[camera]"  # + camera (opencv-python)
-    pip install -e ".[audio]"   # + play_audio (simpleaudio)
 
 Or just run the file with the deps available:
 
@@ -69,9 +68,12 @@ report `unsupported`.
 
 ## Unsupported / stubbed
 
-- `ui_tree` — not implemented (out of scope).
+- `ui_tree` — full UI Automation tree on Windows (needs `comtypes`, installed by default there);
+  top-level window list on macOS/Linux, same as the compiled clients.
 - `elevate` — returns `unsupported` (cannot re-launch a live stdio process elevated).
-- `camera` / `play_audio` — require the optional `[camera]` / `[audio]` extras.
+- `camera` — requires the optional `[camera]` extra.
+- `play_audio` — plays WAV, MP3, OGG, FLAC or M4A with optional `volume` (Windows: built-in MCI;
+  macOS: `afplay`; Linux: first of `ffplay`, `mpv`, `paplay`, `mpg123`, `aplay` found).
 
 ## Cloud client: `screenmcp_desktop.py` (open-source alternative to the compiled app)
 
@@ -114,8 +116,7 @@ GUI notes: on Linux the tray needs a system tray (AppIndicator via `python3-gi`,
 X11 tray); with the plain X11 backend there is no tray menu, so clicking the icon opens
 the window, which has Connect/Disconnect/Quit. Install `python3-tk` if tkinter is missing.
 
-Not implemented yet compared to the compiled client: `ui_tree` (returns an error), the
-local-mode HTTP server, and MP3 in `play_audio` (WAV only).
+Not implemented compared to the compiled client: the local-mode HTTP server.
 
 ## Tests
 
