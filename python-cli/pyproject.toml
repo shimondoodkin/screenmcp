@@ -1,17 +1,23 @@
 [project]
 name = "screenmcp-cli"
 version = "0.1.0"
-description = "Standalone local stdio MCP server for desktop control (ScreenMCP)."
+description = "ScreenMCP desktop control in plain Python: local stdio MCP server + open-source cloud client."
 requires-python = ">=3.9"
-dependencies = ["mss", "pynput", "Pillow", "pyperclip", "pygetwindow; sys_platform == 'win32'"]
+dependencies = ["mss", "pynput", "Pillow", "pyperclip", "pygetwindow; sys_platform == 'win32'",
+                "websockets>=13", "tomli; python_version < '3.11'"]
 
 [project.optional-dependencies]
 camera = ["opencv-python"]
 audio = ["simpleaudio"]
+gui = ["pystray"]
 dev = ["pytest"]
 
 [project.scripts]
 screenmcp-cli = "screenmcp_cli:run"
+screenmcp-desktop = "screenmcp_desktop:main"
+
+[tool.setuptools]
+py-modules = ["screenmcp_cli", "screenmcp_desktop"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

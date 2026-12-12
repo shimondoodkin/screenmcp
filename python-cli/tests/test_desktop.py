@@ -1,0 +1,295 @@
+"""Tests for screenmcp_desktop: config, protocol adapters, and a full relay round trip
+against an in-process fake worker (HTTP API + SSE + WebSocket)."""
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+import screenmcp_cli as cli
+import screenmcp_desktop as d
+
+
+# --- config ------------------------------------------------------------------
+def test_config_roundtrip_generates_device_id(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = d.Config.load(path)
+    assert len(cfg.device_id) == 32 and int(cfg.device_id, 16) >= 0
+    cfg.set(token='pk_"quoted"\\x', device_name="Box", auto_connect=False)
+    cfg.save()
+    again = d.Config.load(path)
+    assert again.device_id == cfg.device_id
+    assert again.token == 'pk_"quoted"\\x'
+    assert again.auto_connect is False
+    # Option<> fields left unset are omitted so the Rust client parses the file.
+    assert "worker_url" not in path.read_text()
+
+
+def test_config_preserves_unknown_keys_from_rust_client(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('device_id = "abc"\ntoken = "pk_1"\nfuture_field = "keep"\n')
+    cfg = d.Config.load(path)
+    cfg.save()
+    assert 'future_field = "keep"' in path.read_text()
+
+
+def test_effective_token_and_url_follow_rust_rules(tmp_path):
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_cloud"})
+    assert cfg.is_ready() and not cfg.opensource
+    assert cfg.effective_token() == "pk_cloud"
+    assert cfg.effective_api_url() == "https://api.screenmcp.com"
+    cfg.set(opensource_server_enabled=True, opensource_user_id="local-user",
+            opensource_api_url="http://localhost:3000/")
+    assert cfg.opensource
+    assert cfg.effective_token() == "local-user"
+    assert cfg.effective_api_url() == "http://localhost:3000"
+
+
+def test_url_helpers():
+    assert d.to_ws_url("https://w.example") == "wss://w.example"
+    assert d.to_ws_url("http://w:8080") == "ws://w:8080"
+    assert d.to_ws_url("wss://x") == "wss://x"
+    assert d.to_http_url("wss://worker0.example/") == "https://worker0.example"
+
+
+def test_parse_sse_block():
+    ev = d.parse_sse_block('event: x\ndata: {"type":"connect","wsUrl":"ws://w"}')
+    assert ev == {"type": "connect", "wsUrl": "ws://w"}
+    assert d.parse_sse_block(": heartbeat") is None
+
+
+# --- command adapter ---------------------------------------------------------
+class _FakeShot:
+    def __init__(self, w, h):
+        self.size = (w, h)
+        self.rgb = b"\x10\x20\x30" * (w * h)
+
+
+class _FakeGrabber:
+    monitors = [{"left": 0, "top": 0, "width": 2912, "height": 1638}] * 2
+
+    def grab(self, region):
+        return _FakeShot(region["width"], region["height"])
+
+
+class _FakeMouse:
+    def __init__(self):
+        self.position = (0, 0)
+        self.events = []
+
+    def click(self, button, count):
+        self.events.append(("click", self.position, count))
+
+    def scroll(self, dx, dy):
+        self.events.append(("scroll", self.position, dx, dy))
+
+
+@pytest.fixture
+def fakes(monkeypatch):
+    m = _FakeMouse()
+    monkeypatch.setattr(cli, "grabber", lambda: _FakeGrabber())
+    monkeypatch.setattr(cli, "mouse", lambda: m)
+    monkeypatch.setattr(cli, "_button", lambda name="left": name)
+    return m
+
+
+def _runner(tmp_path, **values):
+    return d.CommandRunner(d.Config(tmp_path / "c.toml", values))
+
+
+def test_screenshot_returns_image_field(tmp_path, fakes):
+    resp = _runner(tmp_path).execute(7, "screenshot", {})
+    assert resp["id"] == 7 and resp["status"] == "ok"
+    assert set(resp["result"]) == {"image"} and len(resp["result"]["image"]) > 10
+
+
+def test_click_scales_from_default_space(tmp_path, fakes):
+    resp = _runner(tmp_path).execute(1, "click", {"x": 728, "y": 409.5})
+    assert resp == {"id": 1, "status": "ok", "result": {}}
+    assert fakes.events == [("click", (1456, 819), 1)]
+
+
+def test_config_max_size_is_applied(tmp_path, fakes):
+    r = _runner(tmp_path, max_screenshot_width=2912, max_screenshot_height=1638)
+    r.execute(1, "click", {"x": 10, "y": 20})
+    assert fakes.events[-1] == ("click", (10, 20), 1)
+
+
+def test_get_screen_size_drops_status_key(tmp_path, fakes):
+    res = _runner(tmp_path).execute(2, "get_screen_size", {})["result"]
+    assert res["width"] == 1456 and res["original_width"] == 2912 and "status" not in res
+
+
+def test_scroll_without_coordinates_uses_current_position(tmp_path, fakes):
+    resp = _runner(tmp_path).execute(3, "scroll", {"direction": "down", "amount": 2})
+    assert resp["status"] == "ok"
+    assert fakes.events == [("scroll", (0, 0), 0, -2)]
+
+
+def test_errors_are_reported_not_raised(tmp_path, fakes):
+    r = _runner(tmp_path)
+    assert r.execute(4, "nope", {}) == {"id": 4, "status": "error", "error": "unknown command: nope"}
+    assert r.execute(5, "click", {})["error"] == "missing x"
+    assert "not implemented" in r.execute(6, "ui_tree", {})["error"]
+
+
+def test_unsupported_becomes_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_import_cv2", lambda: None)
+    resp = _runner(tmp_path).execute(8, "list_cameras", {})
+    assert resp["status"] == "error" and "opencv" in resp["error"]
+
+
+# --- end-to-end against a fake worker ----------------------------------------
+class FakeWorker:
+    """Minimal stand-in for api-server + worker: register, discover, /events SSE, WS relay."""
+
+    def __init__(self, token, discover_http=False):
+        from websockets.sync.server import serve
+        self.token = token
+        self.registered = []
+        self.phone = None
+        self.phone_ready = threading.Event()
+        self.responses = []
+        self.sse_ready = threading.Event()
+        self._sse_events = []
+        self.ws_server = serve(self._ws_handler, "127.0.0.1", 0)
+        self.ws_port = self.ws_server.socket.getsockname()[1]
+        threading.Thread(target=self.ws_server.serve_forever, daemon=True).start()
+        worker = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _auth_ok(self):
+                return self.headers.get("Authorization") == f"Bearer {worker.token}"
+
+            def do_POST(self):  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                if not self._auth_ok():
+                    return self._json(401, {"error": "invalid token"})
+                if self.path == "/api/devices/register":
+                    worker.registered.append(body)
+                    return self._json(200, {"device_number": 1})
+                if self.path == "/api/discover":
+                    # The real worker serves WS and /events on one port; this fake splits them,
+                    # so discover points either at the WS port or at the SSE (HTTP) port.
+                    port = worker.http.server_address[1] if discover_http else worker.ws_port
+                    return self._json(200, {"wsUrl": f"ws://127.0.0.1:{port}"})
+                self._json(404, {})
+
+            def do_GET(self):  # noqa: N802
+                if not self.path.startswith("/events") or not self._auth_ok():
+                    return self._json(401, {})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"type":"connected"}\n\n')
+                self.wfile.flush()
+                worker.sse_ready.set()
+                while True:
+                    if worker._sse_events:
+                        self.wfile.write(f"data: {json.dumps(worker._sse_events.pop(0))}\n\n".encode())
+                        self.wfile.flush()
+                    time.sleep(0.05)
+
+            def _json(self, code, obj):
+                raw = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.http.daemon_threads = True
+        self.api_url = f"http://127.0.0.1:{self.http.server_address[1]}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def push_sse(self, event):
+        self._sse_events.append(event)
+
+    def _ws_handler(self, ws):
+        auth = json.loads(ws.recv())
+        if auth.get("user_id") != self.token or auth.get("role") != "phone":
+            ws.send(json.dumps({"type": "auth_fail", "error": "bad token"}))
+            return
+        ws.send(json.dumps({"type": "auth_ok", "resume_from": 0}))
+        self.auth = auth
+        self.phone = ws
+        self.phone_ready.set()
+        for raw in ws:
+            self.responses.append(json.loads(raw))
+
+    def close(self):
+        self.ws_server.shutdown()
+        self.http.shutdown()
+
+
+def _wait(pred, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_cloud_mode_round_trip(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_test", "api_url": w.api_url, "device_id": "ab" * 16})
+    try:
+        d.register_device(cfg)
+        assert w.registered[0]["deviceId"] == "ab" * 16 and w.registered[0]["role"] == "phone"
+        client = d.DeviceClient(cfg)
+        client.start()
+        assert w.phone_ready.wait(10), client.status
+        assert w.auth["device_id"] == "ab" * 16 and w.auth["last_ack"] == 0
+        assert _wait(lambda: client.status == d.CONNECTED)
+        w.phone.send(json.dumps({"type": "ping"}))
+        w.phone.send(json.dumps({"id": 42, "cmd": "click", "params": {"x": 1, "y": 1}}))
+        w.phone.send(json.dumps({"id": 43, "cmd": "screenshot"}))
+        assert _wait(lambda: len(w.responses) >= 5)
+        assert w.responses[0] == {"type": "pong"}
+        assert w.responses[1] == {"ack": 42}
+        assert w.responses[2] == {"id": 42, "status": "ok", "result": {}}
+        assert w.responses[3] == {"ack": 43}
+        assert w.responses[4]["status"] == "ok" and "image" in w.responses[4]["result"]
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_opensource_mode_waits_for_sse_connect(tmp_path, fakes):
+    w = FakeWorker("local-user", discover_http=True)
+    cfg = d.Config(tmp_path / "c.toml", {
+        "opensource_server_enabled": True, "opensource_user_id": "local-user",
+        "opensource_api_url": w.api_url, "device_id": "cd" * 16})
+    client = d.DeviceClient(cfg)
+    try:
+        client.start()
+        assert w.sse_ready.wait(10)
+        time.sleep(0.3)
+        assert not w.phone_ready.is_set()  # no WS until told to connect
+        w.push_sse({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}", "target_device_id": "other"})
+        time.sleep(0.3)
+        assert not w.phone_ready.is_set()  # not for us
+        w.push_sse({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}", "target_device_id": "cd" * 16})
+        assert w.phone_ready.wait(10)
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_bad_token_reports_error(tmp_path, fakes):
+    w = FakeWorker("pk_right")
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_wrong", "api_url": w.api_url,
+                                         "worker_url": f"ws://127.0.0.1:{w.ws_port}", "device_id": "ef" * 16})
+    client = d.DeviceClient(cfg)
+    try:
+        client.start()
+        assert _wait(lambda: client.status.startswith("Error: auth failed"))
+        client.stop()
+    finally:
+        w.close()
