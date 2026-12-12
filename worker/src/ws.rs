@@ -750,7 +750,7 @@ async fn handle_sse(
     }
 
     // Register SSE client
-    let mut event_rx = connections.register_sse(&device_id).await;
+    let (sse_id, mut event_rx) = connections.register_sse(&device_id).await;
     if let Err(e) = state.set_presence(&device_id, "sse").await {
         warn!(%device_id, "failed to set sse presence: {e}");
     }
@@ -781,8 +781,10 @@ async fn handle_sse(
     }
 
     // Cleanup
-    connections.unregister_sse(&device_id).await;
-    let _ = state.clear_presence(&device_id, "sse").await;
+    // Only the current stream clears presence; a replaced one leaves its successor alone.
+    if connections.unregister_sse(&device_id, sse_id).await {
+        let _ = state.clear_presence(&device_id, "sse").await;
+    }
     let _ = writer.shutdown().await;
     info!(%addr, %device_id, "SSE client disconnected");
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, RwLock};
@@ -17,8 +18,10 @@ pub struct Connections {
     response_tx: broadcast::Sender<(String, i64, String)>,
     /// Track last disconnect time per device_id to enforce cooldown
     last_disconnect: RwLock<HashMap<String, Instant>>,
-    /// SSE client senders: device_id -> channel to push SSE events
-    sse_clients: RwLock<HashMap<String, mpsc::Sender<String>>>,
+    /// SSE client senders: device_id -> (registration id, channel to push SSE events)
+    sse_clients: RwLock<HashMap<String, (u64, mpsc::Sender<String>)>>,
+    /// Source of SSE registration ids, so a replaced stream can't unregister its successor
+    next_sse_id: AtomicU64,
     /// Version info per connection: device_id -> ClientVersion
     versions: RwLock<HashMap<String, ClientVersion>>,
 }
@@ -35,6 +38,7 @@ impl Connections {
             response_tx,
             last_disconnect: RwLock::new(HashMap::new()),
             sse_clients: RwLock::new(HashMap::new()),
+            next_sse_id: AtomicU64::new(1),
             versions: RwLock::new(HashMap::new()),
         })
     }
@@ -133,29 +137,40 @@ impl Connections {
         self.response_tx.subscribe()
     }
 
-    /// Register an SSE client for a device_id. Returns a Receiver for events.
+    /// Register an SSE client for a device_id. Returns its registration id (pass it to
+    /// `unregister_sse`) and a Receiver for events.
     /// Replaces any existing SSE connection for the same device_id.
-    pub async fn register_sse(&self, device_id: &str) -> mpsc::Receiver<String> {
+    pub async fn register_sse(&self, device_id: &str) -> (u64, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(64);
+        let id = self.next_sse_id.fetch_add(1, Ordering::Relaxed);
         let mut clients = self.sse_clients.write().await;
         if clients.contains_key(device_id) {
             warn!(device_id, "replacing existing SSE connection");
         }
-        clients.insert(device_id.to_string(), tx);
+        clients.insert(device_id.to_string(), (id, tx));
         info!(device_id, "SSE client registered");
-        rx
+        (id, rx)
     }
 
-    /// Unregister an SSE client for a device_id.
-    pub async fn unregister_sse(&self, device_id: &str) {
-        self.sse_clients.write().await.remove(device_id);
-        info!(device_id, "SSE client unregistered");
+    /// Unregister the SSE client with this registration id. Does nothing if a newer
+    /// connection has replaced it: a replaced stream ends after its successor registered,
+    /// and removing by device_id alone would drop the successor too.
+    /// Returns true if this registration was the current one.
+    pub async fn unregister_sse(&self, device_id: &str, id: u64) -> bool {
+        let mut clients = self.sse_clients.write().await;
+        if clients.get(device_id).map(|(current, _)| *current) == Some(id) {
+            clients.remove(device_id);
+            info!(device_id, "SSE client unregistered");
+            true
+        } else {
+            false
+        }
     }
 
     /// Send an SSE event to a specific device. Returns true if sent.
     pub async fn send_sse_event(&self, device_id: &str, event_json: &str) -> bool {
         let clients = self.sse_clients.read().await;
-        if let Some(tx) = clients.get(device_id) {
+        if let Some((_, tx)) = clients.get(device_id) {
             tx.try_send(event_json.to_string()).is_ok()
         } else {
             false
@@ -192,5 +207,27 @@ impl Connections {
                 let _ = tx.send(msg.clone()).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replaced SSE stream ends after its successor registered. Its cleanup must not
+    /// unregister the successor, or the device stops receiving wake-up events.
+    #[tokio::test]
+    async fn replaced_sse_stream_does_not_unregister_its_successor() {
+        let c = Connections::new();
+        let (old_id, mut old_rx) = c.register_sse("dev").await;
+        let (new_id, mut new_rx) = c.register_sse("dev").await;
+        assert!(old_rx.recv().await.is_none(), "old stream's channel closes when replaced");
+
+        assert!(!c.unregister_sse("dev", old_id).await, "old cleanup is a no-op");
+        assert!(c.send_sse_event("dev", "hello").await);
+        assert_eq!(new_rx.recv().await.as_deref(), Some("hello"));
+
+        assert!(c.unregister_sse("dev", new_id).await);
+        assert!(!c.send_sse_event("dev", "gone").await);
     }
 }
