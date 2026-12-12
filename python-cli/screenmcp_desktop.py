@@ -44,6 +44,8 @@ import screenmcp_cli as cli
 VERSION = "0.1.0"
 DEFAULT_API_URL = "https://api.screenmcp.com"
 SIGN_IN_URL = "https://screenmcp.com/auth/desktop?port={port}"
+WEBSITE_URL = "https://screenmcp.com"
+DASHBOARD_URL = "https://screenmcp.com/dashboard"
 
 log = logging.getLogger("screenmcp")
 
@@ -392,12 +394,16 @@ class DeviceClient:
         self._ws = None
         self._stopped = threading.Event()
         self._sse_gen = 0
+        self._sse_resp = None             # open SSE response, closed on stop so the next one starts clean
+        self.last_error = ""              # latest connection/SSE problem, for the GUI; "" once connected
 
     # -- status ---------------------------------------------------------------
     def _set_status(self, status: str) -> None:
         if status != self.status:
             log.info("status: %s", status)
         self.status = status
+        if status == CONNECTED:
+            self.last_error = ""
         if self.on_status:
             try:
                 self.on_status(status)
@@ -417,6 +423,16 @@ class DeviceClient:
     def stop(self) -> None:
         self._stopped.set()
         self._sse_gen += 1
+        # Close the old event stream now rather than leaving it to time out: a worker that
+        # sees the old stream end after the new one registered may drop the new one too.
+        resp, self._sse_resp = self._sse_resp, None
+        if resp is not None:
+            # Shut the socket down rather than resp.close(): close() waits for the SSE
+            # thread's blocked readline (up to the 75 s read timeout); shutdown wakes it now.
+            try:
+                resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
         self.disconnect()
 
     def restart(self, cfg: Optional[Config] = None) -> None:
@@ -464,6 +480,7 @@ class DeviceClient:
             except Exception as e:
                 log.warning("connection error: %s", e)
                 if self._current(gen):
+                    self.last_error = str(e)
                     self._set_status(f"Error: {e}")
             if not (auto_reconnect and self._current(gen)):
                 break
@@ -593,7 +610,10 @@ class DeviceClient:
                 self._sse_stream(sse_gen, url)
                 backoff = 1  # was connected, then dropped
             except Exception as e:
+                if sse_gen != self._sse_gen or self._stopped.is_set():
+                    return  # stop() closed this stream on purpose
                 log.warning("SSE: %s", e)
+                self.last_error = f"can't reach the event server: {e}"
                 backoff = min(backoff * 2, 60)
             if self._stopped.wait(backoff):
                 return
@@ -611,6 +631,12 @@ class DeviceClient:
         except urllib.error.HTTPError as e:
             raise ApiError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}") from None
         log.info("SSE: connected")
+        if sse_gen != self._sse_gen:
+            resp.close()  # stopped while connecting
+            return
+        self._sse_resp = resp
+        if self.last_error.startswith("can't reach the event server"):
+            self.last_error = ""
         block = []
         with resp:
             while sse_gen == self._sse_gen and not self._stopped.is_set():
@@ -656,7 +682,10 @@ def browser_sign_in(cfg: Config, timeout: float = 300,
                 result["token"], result["email"] = token, (qs.get("email") or [""])[0]
             body = ("<h2 style='color:#2e7d32'>&#10004; Signed in. You can close this tab.</h2>" if ok
                     else "<h2 style='color:#c62828'>Sign-in failed. No token received.</h2>")
-            page = f"<!DOCTYPE html><html><body style='font-family:system-ui;text-align:center;padding:60px'>{body}</body></html>"
+            # Take the key out of the address bar and tab title right away.
+            page = ("<!DOCTYPE html><html><head><title>ScreenMCP sign-in</title>"
+                    "<script>history.replaceState(null,'','/done')</script></head>"
+                    f"<body style='font-family:system-ui;text-align:center;padding:60px'>{body}</body></html>")
             self.send_response(200 if ok else 400)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -725,11 +754,28 @@ def _set_dpi_aware() -> None:
             pass
 
 
+def status_text(client: "DeviceClient") -> str:
+    """Plain-language status for the tray and the window."""
+    cfg = client.cfg
+    if not cfg.is_ready():
+        return "Not signed in"
+    s = client.status
+    if s == CONNECTED:
+        return "Connected"
+    if s in (CONNECTING, RECONNECTING):
+        return s.replace("...", "…")
+    if s.startswith("Error"):
+        return "Can't connect"
+    if cfg.opensource:
+        return "Waiting for a controller"  # open-source mode connects when a controller asks
+    return "Not connected"
+
+
 def run_gui(client: DeviceClient) -> None:
     try:
         import pystray
         import tkinter as tk
-        from tkinter import messagebox, ttk
+        from tkinter import ttk
     except ImportError as e:
         sys.exit(f"--gui needs pystray and tkinter ({e}). Install with: pip install 'screenmcp-cli[gui]'"
                  " (on Linux also: sudo apt install python3-tk)")
@@ -751,116 +797,221 @@ def run_gui(client: DeviceClient) -> None:
                 break
         root.after(100, pump)
 
-    def tick() -> None:
-        # Status changes refresh the window right away; this keeps the command count live.
-        refresh_window()
-        root.after(1000, tick)
+    def connected() -> bool:
+        return client.status in (CONNECTED, CONNECTING, RECONNECTING)
+
+    def can_connect() -> bool:
+        return client.cfg.is_ready() and not connected()
 
     window: Dict[str, Any] = {}
 
     def refresh_window() -> None:
-        w = window.get("vars")
+        w = window.get("w")
+        if not w or not window["top"].winfo_exists():
+            return
+        cfg = client.cfg
+        text = status_text(client)
+        w["status"].set(text)
+        w["dot"].configure(foreground=_STATUS_COLORS.get(client.status, "#c62828")
+                           if cfg.is_ready() else "#757575")
+        if client.status == CONNECTED:
+            detail = (f'This computer is online as "{cfg.effective_device_name()}". '
+                      f"Commands handled: {client.commands_handled}.")
+        elif not cfg.is_ready():
+            detail = "Sign in with your ScreenMCP account to put this computer online."
+        elif client.last_error:
+            detail = f"Problem: {client.last_error}"
+        elif cfg.opensource:
+            detail = "Connects when a controller sends a command."
+        else:
+            detail = "Click Connect to put this computer online."
+        w["detail"].set(detail)
+        w["connect"].configure(state="normal" if can_connect() else "disabled")
+        w["disconnect"].configure(state="normal" if connected() else "disabled")
+        signed_in = bool(cfg.token)
+        w["account"].set(f"Signed in as {cfg.email}" if cfg.email
+                         else "Using an API key" if signed_in else "Not signed in")
+        w["sign_in"].configure(text="Sign in again" if signed_in else "Sign in with browser")
+        w["sign_out"].configure(state="normal" if signed_in else "disabled")
+        w["save"].configure(state="normal" if w["dirty"]() else "disabled")
+
+    def set_message(text: str, error: bool = False) -> None:
+        w = window.get("w")
         if w and window["top"].winfo_exists():
-            w["status"].set(f"{client.status}   ({client.commands_handled} commands)")
-            w["worker"].set(client.worker_url if client.status == CONNECTED and client.worker_url else "-")
+            w["message"].set(text)
+            w["message_label"].configure(foreground="#c62828" if error else "#2e7d32")
+
+    def register_and_restart(done_msg: str) -> None:
+        """Background: register this device, reconnect, then report the result in the window."""
+        try:
+            register_device(client.cfg)
+            msg, err = done_msg, False
+        except Exception as e:
+            msg, err = f"{done_msg.rstrip('.')}, but registering this computer failed: {e}", True
+        client.restart(client.cfg)
+        on_ui(lambda: (set_message(msg, err), refresh_window()))
 
     def show_window() -> None:
         if window.get("top") is not None and window["top"].winfo_exists():
             refresh_window()
             window["top"].deiconify()
             window["top"].lift()
+            window["top"].focus_force()
             return
         cfg = client.cfg
         top = tk.Toplevel(root)
-        top.title("ScreenMCP (open-source Python client)")
+        top.title("ScreenMCP")
         top.resizable(False, False)
-        frm = ttk.Frame(top, padding=12)
-        frm.grid()
-        v = {
-            "status": tk.StringVar(), "worker": tk.StringVar(),
+        frm = ttk.Frame(top, padding="10.5p")
+        frm.grid(sticky="nsew")
+        frm.columnconfigure(1, weight=1)
+        w: Dict[str, Any] = {
+            "status": tk.StringVar(), "detail": tk.StringVar(), "account": tk.StringVar(),
+            "message": tk.StringVar(),
             "token": tk.StringVar(value=cfg.token), "name": tk.StringVar(value=cfg.effective_device_name()),
             "api_url": tk.StringVar(value=cfg.api_url),
             "oss": tk.BooleanVar(value=bool(cfg.opensource_server_enabled)),
             "oss_user": tk.StringVar(value=cfg.opensource_user_id),
             "oss_url": tk.StringVar(value=cfg.opensource_api_url),
+            "advanced": tk.BooleanVar(value=bool(cfg.opensource_server_enabled)),
         }
-        row = 0
 
-        def label(text, value):
-            """value: a StringVar (live) or a plain string (static)."""
-            nonlocal row
-            ttk.Label(frm, text=text).grid(row=row, column=0, sticky="w", pady=2)
-            kw = {"textvariable": value} if isinstance(value, tk.StringVar) else {"text": value}
-            ttk.Label(frm, **kw).grid(row=row, column=1, sticky="w")
-            row += 1
+        def form_values() -> Dict[str, Any]:
+            return dict(token=w["token"].get().strip(), device_name=w["name"].get().strip(),
+                        api_url=w["api_url"].get().strip() or DEFAULT_API_URL,
+                        opensource_server_enabled=bool(w["oss"].get()),
+                        opensource_user_id=w["oss_user"].get().strip(),
+                        opensource_api_url=w["oss_url"].get().strip())
 
-        def entry(text, var, **kw):
-            nonlocal row
-            ttk.Label(frm, text=text).grid(row=row, column=0, sticky="w", pady=2)
-            e = ttk.Entry(frm, textvariable=var, width=46, **kw)
-            e.grid(row=row, column=1, sticky="we")
-            row += 1
-            return e
+        def saved_values() -> Dict[str, Any]:
+            c = client.cfg
+            return dict(token=c.token, device_name=c.effective_device_name(),
+                        api_url=c.api_url or DEFAULT_API_URL,
+                        opensource_server_enabled=bool(c.opensource_server_enabled),
+                        opensource_user_id=c.opensource_user_id, opensource_api_url=c.opensource_api_url)
 
-        label("Status:", v["status"])
-        label("Worker:", v["worker"])
-        label("Device ID:", cfg.device_id)
-        if cfg.email:
-            label("Signed in as:", cfg.email)
-        ttk.Separator(frm).grid(row=row, column=0, columnspan=2, sticky="we", pady=8)
-        row += 1
-        entry("API key:", v["token"], show="•")
-        entry("Device name:", v["name"])
-        entry("API server:", v["api_url"])
-        ttk.Checkbutton(frm, text="Open Source Server", variable=v["oss"]).grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 2))
-        row += 1
-        oss_entries = [entry("User ID:", v["oss_user"]), entry("API Server URL:", v["oss_url"])]
+        w["dirty"] = lambda: form_values() != saved_values()
 
-        def sync_oss(*_):
-            for e in oss_entries:
-                e.configure(state="normal" if v["oss"].get() else "disabled")
-        v["oss"].trace_add("write", sync_oss)
-        sync_oss()
+        # -- status ----------------------------------------------------------
+        head = ttk.Frame(frm)
+        head.grid(row=0, column=0, columnspan=2, sticky="we")
+        head.columnconfigure(1, weight=1)
+        w["dot"] = ttk.Label(head, text="●", font=("Segoe UI", 16))
+        w["dot"].grid(row=0, column=0, padx=("0p", "4.5p"))
+        ttk.Label(head, textvariable=w["status"], font=("Segoe UI", 13, "bold")).grid(row=0, column=1, sticky="w")
+        w["connect"] = ttk.Button(head, text="Connect", command=lambda: (client.connect(), refresh_window()))
+        w["connect"].grid(row=0, column=2, padx="1.5p")
+        w["disconnect"] = ttk.Button(head, text="Disconnect", command=lambda: (client.disconnect(), refresh_window()))
+        w["disconnect"].grid(row=0, column=3, padx="1.5p")
+        ttk.Label(frm, textvariable=w["detail"], wraplength="315p", foreground="#555").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=("3p", "7.5p"))
 
-        def save():
-            cfg.set(token=v["token"].get().strip(), device_name=v["name"].get().strip(),
-                    api_url=v["api_url"].get().strip() or DEFAULT_API_URL,
-                    opensource_server_enabled=bool(v["oss"].get()),
-                    opensource_user_id=v["oss_user"].get().strip(),
-                    opensource_api_url=v["oss_url"].get().strip())
-            cfg.save()
-            threading.Thread(target=lambda: (try_register(quiet=True), client.restart(cfg)), daemon=True).start()
+        # -- account ---------------------------------------------------------
+        acc = ttk.LabelFrame(frm, text="Account", padding="6p")
+        acc.grid(row=2, column=0, columnspan=2, sticky="we", pady="3p")
+        acc.columnconfigure(1, weight=1)
+        ttk.Label(acc, textvariable=w["account"]).grid(row=0, column=0, columnspan=2, sticky="w")
+        btns = ttk.Frame(acc)
+        btns.grid(row=0, column=2, sticky="e")
 
-        def try_register(quiet=False):
-            try:
-                register_device(client.cfg)
-                if not quiet:
-                    on_ui(lambda: messagebox.showinfo("ScreenMCP", "Device registered.", parent=top))
-            except Exception as e:
-                msg = str(e)
-                on_ui(lambda: messagebox.showerror("ScreenMCP", f"Register failed:\n{msg}", parent=top))
+        def sign_in() -> None:
+            set_message("Finish signing in in your browser…")
 
-        def sign_in():
-            def done(ok, email):
+            def done(ok: bool, email: str) -> None:
                 if ok:
-                    on_ui(lambda: (v["token"].set(client.cfg.token),
-                                   messagebox.showinfo("ScreenMCP", f"Signed in {email}", parent=top)))
-                    try_register(quiet=True)
-                    client.restart()
+                    on_ui(lambda: (w["token"].set(client.cfg.token), w["oss"].set(False)))
+                    register_and_restart(f"Signed in as {email}." if email else "Signed in.")
+                else:
+                    on_ui(lambda: set_message("Sign-in didn't finish. Try again.", True))
             browser_sign_in(client.cfg, on_done=done)
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=row, column=0, columnspan=2, pady=(10, 0), sticky="e")
-        for text, fn in (("Sign in with browser", sign_in),
-                         ("Register", lambda: threading.Thread(target=try_register, daemon=True).start()),
-                         ("Connect", lambda: client.connect()),
-                         ("Disconnect", client.disconnect),
-                         ("Save", save),
-                         ("Quit", lambda: quit_app(window.get("icon")))):
-            ttk.Button(btns, text=text, command=fn).pack(side="left", padx=2)
+        def sign_out() -> None:
+            client.stop()
+            client.cfg.set(token="", email="")
+            client.cfg.save()
+            w["token"].set("")
+            set_message("Signed out. This computer is offline.")
+            refresh_window()
+
+        w["sign_in"] = ttk.Button(btns, text="Sign in with browser", command=sign_in)
+        w["sign_in"].pack(side="left", padx="1.5p")
+        w["sign_out"] = ttk.Button(btns, text="Sign out", command=sign_out)
+        w["sign_out"].pack(side="left", padx="1.5p")
+        ttk.Label(acc, text="or paste an API key:").grid(row=1, column=0, sticky="w", pady=("6p", "0p"))
+        ttk.Entry(acc, textvariable=w["token"], show="•", width=40).grid(
+            row=1, column=1, columnspan=2, sticky="we", pady=("6p", "0p"), padx=("4.5p", "0p"))
+        link = ttk.Label(acc, text="Open your dashboard (devices, API keys, usage)",
+                         foreground="#1976d2", cursor="hand2")
+        link.grid(row=2, column=0, columnspan=3, sticky="w", pady=("4p", "0p"))
+        link.bind("<Button-1>", lambda _e: webbrowser.open(DASHBOARD_URL))
+
+        # -- this computer ---------------------------------------------------
+        dev = ttk.LabelFrame(frm, text="This computer", padding="6p")
+        dev.grid(row=3, column=0, columnspan=2, sticky="we", pady="3p")
+        dev.columnconfigure(1, weight=1)
+        ttk.Label(dev, text="Name:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(dev, textvariable=w["name"], width=40).grid(row=0, column=1, sticky="we", padx=("4.5p", "0p"))
+        ttk.Label(dev, text="Shown in your dashboard and to AI assistants.", foreground="#777").grid(
+            row=1, column=1, sticky="w", padx=("4.5p", "0p"))
+
+        # -- advanced (collapsed) ---------------------------------------------
+        adv_toggle = ttk.Checkbutton(frm, text="Show advanced settings", variable=w["advanced"])
+        adv_toggle.grid(row=4, column=0, columnspan=2, sticky="w", pady=("4.5p", "0p"))
+        adv = ttk.Frame(frm, padding=("13.5p", "3p", "0p", "0p"))
+        adv.columnconfigure(1, weight=1)
+        ttk.Label(adv, text="API server:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(adv, textvariable=w["api_url"], width=40).grid(row=0, column=1, sticky="we", padx=("4.5p", "0p"))
+        ttk.Checkbutton(adv, text="Use my own open-source server", variable=w["oss"]).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=("4.5p", "1.5p"))
+        oss_entries = []
+        for r, (label, key) in enumerate((("User ID:", "oss_user"), ("Server URL:", "oss_url")), start=2):
+            ttk.Label(adv, text=label).grid(row=r, column=0, sticky="w")
+            e = ttk.Entry(adv, textvariable=w[key], width=40)
+            e.grid(row=r, column=1, sticky="we", padx=("4.5p", "0p"), pady="0.8p")
+            oss_entries.append(e)
+        ttk.Label(adv, text=f"Device ID: {cfg.device_id}", foreground="#777").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=("4.5p", "0p"))
+        ttk.Button(adv, text="Open config folder",
+                   command=lambda: webbrowser.open(client.cfg.path.parent.as_uri())).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=("3p", "0p"))
+
+        def sync(*_):
+            adv.grid(row=5, column=0, columnspan=2, sticky="we") if w["advanced"].get() else adv.grid_remove()
+            for e in oss_entries:
+                e.configure(state="normal" if w["oss"].get() else "disabled")
+            refresh_window()
+        for key in ("advanced", "oss", "token", "name", "api_url", "oss_user", "oss_url"):
+            w[key].trace_add("write", sync)
+
+        # -- save + messages -------------------------------------------------
+        foot = ttk.Frame(frm)
+        foot.grid(row=6, column=0, columnspan=2, sticky="we", pady=("9p", "0p"))
+        foot.columnconfigure(0, weight=1)
+        w["message_label"] = ttk.Label(foot, textvariable=w["message"], wraplength="247.5p")
+        w["message_label"].grid(row=0, column=0, sticky="w")
+
+        def save() -> None:
+            values = form_values()
+            if values["opensource_server_enabled"] and not (values["opensource_user_id"] and values["opensource_api_url"]):
+                set_message("Fill in User ID and Server URL to use your own server.", True)
+                return
+            client.cfg.set(**values)
+            client.cfg.save()
+            set_message("Saving…")
+            refresh_window()
+            threading.Thread(target=register_and_restart, args=("Saved.",), daemon=True).start()
+
+        w["save"] = ttk.Button(foot, text="Save", command=save)
+        w["save"].grid(row=0, column=1, sticky="e")
+        ttk.Label(frm, text="Closing this window keeps ScreenMCP running in the tray. "
+                            "To stop it, choose Quit from the tray icon menu.",
+                  foreground="#777", wraplength="315p").grid(row=7, column=0, columnspan=2, sticky="w", pady=("7.5p", "0p"))
+
         top.protocol("WM_DELETE_WINDOW", top.withdraw)  # closing hides; quit from the tray
-        window.update(top=top, vars=v)
-        refresh_window()
+        window.update(top=top, w=w)
+        sync()
+        top.lift()
+        top.focus_force()
 
     def quit_app(icon=None, _item=None) -> None:
         client.stop()
@@ -868,27 +1019,37 @@ def run_gui(client: DeviceClient) -> None:
             icon.stop()
         on_ui(root.destroy)
 
+    # Items are enabled only when they apply, like the Rust tray.
     menu = pystray.Menu(
-        pystray.MenuItem(lambda _i: f"Status: {client.status}", None, enabled=False),
-        pystray.MenuItem(lambda _i: f"Device: {client.cfg.effective_device_name()}", None, enabled=False),
+        pystray.MenuItem(f"About ScreenMCP.com {VERSION}", lambda *_: webbrowser.open(WEBSITE_URL)),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Open ScreenMCP...", lambda *_: on_ui(show_window), default=True),
-        pystray.MenuItem("Connect", lambda *_: client.connect()),
-        pystray.MenuItem("Disconnect", lambda *_: client.disconnect()),
-        pystray.MenuItem("Open config folder", lambda *_: webbrowser.open(client.cfg.path.parent.as_uri())),
+        pystray.MenuItem(lambda _i: f"ScreenMCP: {status_text(client)}", None, enabled=False),
+        pystray.MenuItem(lambda _i: f"This computer: {client.cfg.effective_device_name()}", None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Quit", quit_app),
+        pystray.MenuItem("Settings…", lambda *_: on_ui(show_window), default=True),
+        pystray.MenuItem("Open dashboard", lambda *_: webbrowser.open(DASHBOARD_URL),
+                         enabled=lambda _i: not client.cfg.opensource),
+        pystray.MenuItem("Connect", lambda *_: client.connect(), enabled=lambda _i: can_connect()),
+        pystray.MenuItem("Disconnect", lambda *_: client.disconnect(), enabled=lambda _i: connected()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit ScreenMCP", quit_app),
     )
     icon = pystray.Icon("screenmcp", make_icon_image(client.status), "ScreenMCP", menu)
 
     def on_status(status: str) -> None:
-        icon.icon = make_icon_image(status)
-        icon.title = f"ScreenMCP - {status}"
+        icon.icon = make_icon_image(status if client.cfg.is_ready() else DISCONNECTED)
+        icon.title = f"ScreenMCP - {status_text(client)}"
         try:
             icon.update_menu()
         except Exception:
             pass
         on_ui(refresh_window)
+
+    def tick() -> None:
+        # Status changes refresh the window right away; this keeps the command count
+        # and the last error current.
+        refresh_window()
+        root.after(1000, tick)
 
     window["icon"] = icon
     client.on_status = on_status
