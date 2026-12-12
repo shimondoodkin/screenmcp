@@ -34,6 +34,14 @@ def test_config_preserves_unknown_keys_from_rust_client(tmp_path):
     assert 'future_field = "keep"' in path.read_text()
 
 
+def test_relative_config_path_is_made_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = d.Config.load(d.Path("rel.toml"))
+    assert cfg.path.is_absolute() and cfg.path == tmp_path / "rel.toml"
+    # The tray's "Open config folder" builds a file URI from it; that fails on a relative path.
+    assert cfg.path.parent.as_uri().startswith("file:")
+
+
 def test_effective_token_and_url_follow_rust_rules(tmp_path):
     cfg = d.Config(tmp_path / "c.toml", {"token": "pk_cloud"})
     assert cfg.is_ready() and not cfg.opensource

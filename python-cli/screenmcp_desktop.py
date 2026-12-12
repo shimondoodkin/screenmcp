@@ -100,7 +100,9 @@ CONFIG_DEFAULTS: Dict[str, Any] = {
 
 class Config:
     def __init__(self, path: Optional[Path] = None, values: Optional[Dict[str, Any]] = None):
-        self.path = path or (config_dir() / "config.toml")
+        # Absolute, so a relative --config still works for "Open config folder" (file URIs
+        # need an absolute path) and keeps pointing at the same file if the cwd changes.
+        self.path = Path(path).absolute() if path else (config_dir() / "config.toml")
         self.values: Dict[str, Any] = dict(CONFIG_DEFAULTS)
         if values:
             self.values.update(values)
@@ -704,6 +706,25 @@ def make_icon_image(status: str, size: int = 64):
     return img
 
 
+def _set_dpi_aware() -> None:
+    """Windows: make the process per-monitor DPI aware up front.
+
+    mss does this itself on the first screenshot. If that happens after Tk has started,
+    Tk keeps the font scaling it measured while DPI-unaware and the settings window
+    draws at a fraction of its size on a scaled (e.g. 250%) display. Doing it first
+    gives Tk the real DPI from the start, with the same setting mss would apply."""
+    if not cli.IS_WIN:
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE, as mss
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def run_gui(client: DeviceClient) -> None:
     try:
         import pystray
@@ -713,6 +734,7 @@ def run_gui(client: DeviceClient) -> None:
         sys.exit(f"--gui needs pystray and tkinter ({e}). Install with: pip install 'screenmcp-cli[gui]'"
                  " (on Linux also: sudo apt install python3-tk)")
 
+    _set_dpi_aware()  # before Tk reads the screen DPI, see _set_dpi_aware
     root = tk.Tk()
     root.withdraw()
     root.title("ScreenMCP")
@@ -729,16 +751,22 @@ def run_gui(client: DeviceClient) -> None:
                 break
         root.after(100, pump)
 
+    def tick() -> None:
+        # Status changes refresh the window right away; this keeps the command count live.
+        refresh_window()
+        root.after(1000, tick)
+
     window: Dict[str, Any] = {}
 
     def refresh_window() -> None:
         w = window.get("vars")
         if w and window["top"].winfo_exists():
             w["status"].set(f"{client.status}   ({client.commands_handled} commands)")
-            w["worker"].set(client.worker_url or "-")
+            w["worker"].set(client.worker_url if client.status == CONNECTED and client.worker_url else "-")
 
     def show_window() -> None:
         if window.get("top") is not None and window["top"].winfo_exists():
+            refresh_window()
             window["top"].deiconify()
             window["top"].lift()
             return
@@ -869,6 +897,7 @@ def run_gui(client: DeviceClient) -> None:
     if not client.cfg.is_ready():
         on_ui(show_window)
     root.after(100, pump)
+    root.after(1000, tick)
     try:
         root.mainloop()
     except KeyboardInterrupt:
