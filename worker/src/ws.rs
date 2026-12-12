@@ -138,7 +138,7 @@ pub async fn handle_connection(
 
         match (parsed.method.as_str(), parsed.path.as_str()) {
             ("GET", "/events") => {
-                handle_sse(writer, addr, &parsed, connections, auth).await;
+                handle_sse(writer, addr, &parsed, connections, auth, state.clone()).await;
             }
             ("POST", "/notify") => {
                 handle_notify(writer, addr, &parsed.body, &parsed.headers, connections, auth).await;
@@ -347,6 +347,9 @@ async fn handle_phone_connection(
     if let Err(e) = state.register_connection(device_id).await {
         error!(device_id, "failed to register connection: {e}");
     }
+    if let Err(e) = state.set_presence(device_id, "ws").await {
+        warn!(device_id, "failed to set ws presence: {e}");
+    }
 
     // Send auth_ok
     let server_ack = state.get_last_ack(device_id).await.unwrap_or(0);
@@ -358,8 +361,10 @@ async fn handle_phone_connection(
         return;
     }
 
-    // Replay pending commands
-    match state.get_pending_commands(device_id, last_ack).await {
+    // Replay pending commands the device hasn't acknowledged. Use the higher of
+    // the client's and the server's ack, so a client that always reports
+    // last_ack 0 isn't sent commands it already answered.
+    match state.get_pending_commands(device_id, resume_from).await {
         Ok(commands) => {
             for cmd in commands {
                 let json = serde_json::to_string(&cmd).unwrap();
@@ -450,12 +455,14 @@ async fn handle_phone_connection(
                 if ws_tx.send(Message::Text(json.into())).await.is_err() {
                     break;
                 }
+                let _ = state.set_presence(device_id, "ws").await;
             }
         }
     }
 
     // Cleanup
     connections.unregister_phone(device_id).await;
+    let _ = state.clear_presence(device_id, "ws").await;
     connections.remove_version(device_id).await;
     if let Err(e) = state.unregister_connection(device_id).await {
         error!(device_id, "failed to unregister: {e}");
@@ -660,6 +667,7 @@ async fn handle_sse(
     req: &HttpRequest,
     connections: Arc<Connections>,
     auth: Arc<dyn AuthBackend>,
+    state: Arc<dyn StateBackend>,
 ) {
     use tokio::io::AsyncWriteExt;
 
@@ -743,6 +751,9 @@ async fn handle_sse(
 
     // Register SSE client
     let mut event_rx = connections.register_sse(&device_id).await;
+    if let Err(e) = state.set_presence(&device_id, "sse").await {
+        warn!(%device_id, "failed to set sse presence: {e}");
+    }
 
     // Stream loop
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
@@ -764,12 +775,14 @@ async fn handle_sse(
                 if writer.write_all(b": heartbeat\n\n").await.is_err() {
                     break;
                 }
+                let _ = state.set_presence(&device_id, "sse").await;
             }
         }
     }
 
     // Cleanup
     connections.unregister_sse(&device_id).await;
+    let _ = state.clear_presence(&device_id, "sse").await;
     let _ = writer.shutdown().await;
     info!(%addr, %device_id, "SSE client disconnected");
 }
@@ -845,6 +858,23 @@ async fn handle_notify(
     } else {
         parsed.to_string()
     };
+
+    // A "connect" wake-up tells the device to open a WebSocket. If it already
+    // has one on this worker, waking it only makes it reconnect, which drops
+    // the live connection and can replay in-flight commands (running them
+    // twice). Skip it.
+    let is_connect = parsed.get("type").and_then(|v| v.as_str()) == Some("connect");
+    if is_connect && connections.is_phone_connected(&device_id).await {
+        info!(%addr, %device_id, "skipping connect wake-up: phone already connected");
+        let resp_body = r#"{"ok":true,"skipped":"already connected"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(), resp_body
+        );
+        let _ = writer.write_all(resp.as_bytes()).await;
+        let _ = writer.shutdown().await;
+        return;
+    }
 
     let sent = connections.send_sse_event(&device_id, &event).await;
 

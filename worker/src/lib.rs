@@ -139,4 +139,17 @@ pub trait StateBackend: Send + Sync + 'static {
         cmd_id: i64,
         response_json: &str,
     ) -> Result<(), BackendError>;
+
+    /// Record that a device is reachable on this worker over `channel`
+    /// ("ws" for a phone WebSocket, "sse" for an event stream). Called on
+    /// connect and again on every heartbeat, so a backend can store it with a
+    /// short expiry and stale entries vanish if the worker dies.
+    async fn set_presence(&self, _device_id: &str, _channel: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Clear presence recorded by `set_presence` when the channel closes.
+    async fn clear_presence(&self, _device_id: &str, _channel: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
