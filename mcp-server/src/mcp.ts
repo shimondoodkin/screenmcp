@@ -284,7 +284,7 @@ const phoneTools = [
   },
   {
     name: 'press_key',
-    description: 'Press and release a key in one action (desktop only). For modifier combos, use hold_key/release_key instead.',
+    description: 'Press and release a key in one action. Desktop: any key below. Android/Android TV: up, down, left, right (D-pad), enter/center/ok, back, home, recents/menu, notifications. For modifier combos on desktop, use hold_key/release_key instead.',
     inputSchema: {
       device_id: deviceIdParam,
       key: z.string().describe('Key name: shift, ctrl, alt, meta/cmd, tab, enter, escape, space, backspace, delete, home, end, pageup, pagedown, up, down, left, right, f1-f12, or a single character'),

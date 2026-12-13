@@ -411,22 +411,16 @@ class WebSocketClient(
                 val maxWidth = mwD.toInt()
                 val maxHeight = mhD.toInt()
 
-                service.takeScreenshot(object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                service.captureScreen { captured, err ->
+                    if (captured == null) {
+                        tlog("CMD #$id screenshot failed: $err (${System.currentTimeMillis() - cmdStartMs}ms)")
+                        sendResponse(ws, id, "error", error = err ?: "screenshot failed")
+                        return@captureScreen
+                    }
                         try {
                             val captureMs = System.currentTimeMillis() - cmdStartMs
                             tlog("CMD #$id captured (${captureMs}ms)")
-
-                            val hwBuffer = result.hardwareBuffer
-                            val colorSpace = result.colorSpace
-                            val bitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
-                            if (bitmap == null) {
-                                sendResponse(ws, id, "error", error = "failed to create bitmap")
-                                return
-                            }
-                            var softBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                            bitmap.recycle()
-                            hwBuffer.close()
+                            var softBitmap: Bitmap = captured
 
                             softBitmap = service.scaleBitmap(softBitmap, maxWidth, maxHeight)
                             // Output bitmap == screenshot space for full capture: identity map.
@@ -444,13 +438,7 @@ class WebSocketClient(
                             tlog("CMD #$id error: ${e.message} (${System.currentTimeMillis() - cmdStartMs}ms)")
                             sendResponse(ws, id, "error", error = e.message)
                         }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        tlog("CMD #$id screenshot failed: $errorCode (${System.currentTimeMillis() - cmdStartMs}ms)")
-                        sendResponse(ws, id, "error", error = "screenshot failed: $errorCode")
-                    }
-                })
+                }
             }
 
             "ui_tree" -> {
@@ -788,19 +776,13 @@ class WebSocketClient(
                 }
                 val quality = params?.optInt("quality", 100) ?: 100
 
-                service.takeScreenshot(object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                service.captureScreen { captured, err ->
+                    if (captured == null) {
+                        sendResponse(ws, id, "error", error = err ?: "screenshot failed")
+                        return@captureScreen
+                    }
                         try {
-                            val hwBuffer = result.hardwareBuffer
-                            val colorSpace = result.colorSpace
-                            val bitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
-                            if (bitmap == null) {
-                                sendResponse(ws, id, "error", error = "failed to create bitmap")
-                                return
-                            }
-                            val softBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                            bitmap.recycle()
-                            hwBuffer.close()
+                            val softBitmap: Bitmap = captured
 
                             val fullW = softBitmap.width.toDouble()
                             val fullH = softBitmap.height.toDouble()
@@ -821,7 +803,7 @@ class WebSocketClient(
                             if (cropW <= 0 || cropH <= 0) {
                                 softBitmap.recycle()
                                 sendResponse(ws, id, "error", error = "region has zero or negative size")
-                                return
+                                return@captureScreen
                             }
 
                             var cropped = Bitmap.createBitmap(softBitmap, pxMinX, pxMinY, cropW, cropH)
@@ -853,15 +835,20 @@ class WebSocketClient(
                         } catch (e: Exception) {
                             sendResponse(ws, id, "error", error = "screenshot_region failed: ${e.message}")
                         }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        sendResponse(ws, id, "error", error = "screenshot failed: $errorCode")
-                    }
-                })
+                }
             }
 
-            "hold_key", "release_key", "press_key", "hotkey", "mouse_move",
+            "press_key" -> {
+                val key = params?.optString("key", "") ?: ""
+                if (key.isEmpty()) {
+                    sendResponse(ws, id, "error", error = "missing key param")
+                    return
+                }
+                val err = service.pressKey(key)
+                if (err == null) sendResponse(ws, id, "ok") else sendResponse(ws, id, "error", error = err)
+            }
+
+            "hold_key", "release_key", "hotkey", "mouse_move",
             "screenshot_window", "is_elevated", "elevate" -> {
                 sendResponse(ws, id, "ok", result = JSONObject().put("unsupported", true))
             }
