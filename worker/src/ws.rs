@@ -96,6 +96,158 @@ fn extract_client_ip(headers: &HashMap<String, String>, peer_addr: &SocketAddr) 
     peer_addr.ip().to_string()
 }
 
+/// Largest HTTP request body accepted (a forwarded response with a big screenshot).
+const MAX_HTTP_BODY: usize = 64 * 1024 * 1024;
+
+/// Read an HTTP request: up to the end of the headers, then Content-Length body bytes.
+async fn read_http_request(reader: &mut tokio::net::tcp::OwnedReadHalf) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = vec![0u8; 65536];
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    loop {
+        if let Some(end) = header_end {
+            if buf.len() >= end + content_length {
+                break;
+            }
+        }
+        let n = match timeout(Duration::from_secs(30), reader.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                content_length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+                    .min(MAX_HTTP_BODY);
+            } else if buf.len() > 64 * 1024 {
+                break; // headers too large
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Write a JSON HTTP response and close the connection.
+async fn write_json(writer: &mut tokio::net::tcp::OwnedWriteHalf, status: &str, body: &str) {
+    use tokio::io::AsyncWriteExt;
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = writer.write_all(resp.as_bytes()).await;
+    let _ = writer.shutdown().await;
+}
+
+/// Worker-to-worker and operator endpoints under /internal/.
+///
+/// Authenticated with the notify secret as a Bearer token. Requests that came
+/// through the load balancer (they carry X-Forwarded-For) are refused, so these
+/// are reachable only on the internal network. Without a configured secret,
+/// only loopback callers are accepted (open-source single worker).
+///
+///   POST /internal/phone       {device_id, message}          -> deliver to local phone
+///   POST /internal/controllers {device_id, message, cmd_id?} -> deliver to local controllers
+///   POST /internal/sse         {device_id, event}            -> deliver to local SSE stream
+///   POST /internal/evict       {device_id, channel: ws|sse}  -> close local phone/SSE
+///   POST /internal/drain       {spread_secs?}                -> start a drain
+///   GET  /internal/stats                                     -> connection counts
+async fn handle_internal(
+    method: &str,
+    path: &str,
+    req: &HttpRequest,
+    addr: SocketAddr,
+    connections: &Arc<Connections>,
+    auth: &Arc<dyn AuthBackend>,
+) -> (&'static str, String) {
+    if req.headers.contains_key("x-forwarded-for") {
+        return ("404 Not Found", r#"{"error":"not found"}"#.into());
+    }
+    let bearer = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
+    let authorized = match auth.notify_secret() {
+        Some(secret) => bearer == Some(secret),
+        None => addr.ip().is_loopback(),
+    };
+    if !authorized {
+        warn!(%addr, path, "internal request rejected");
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.into());
+    }
+
+    let body: serde_json::Value = if req.body.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&req.body) {
+            Ok(v) => v,
+            Err(_) => return ("400 Bad Request", r#"{"error":"invalid JSON body"}"#.into()),
+        }
+    };
+    let device_id = body.get("device_id").and_then(|v| v.as_str()).map(|s| s.replace('-', ""));
+    let text = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let missing = || ("400 Bad Request", r#"{"error":"missing device_id or message"}"#.to_string());
+
+    match (method, path) {
+        ("POST", "/internal/phone") => {
+            let (Some(device_id), Some(message)) = (device_id, text("message")) else { return missing() };
+            let delivered = connections.send_to_phone(&device_id, &message).await;
+            ("200 OK", serde_json::json!({ "delivered": delivered }).to_string())
+        }
+        ("POST", "/internal/controllers") => {
+            let (Some(device_id), Some(message)) = (device_id, text("message")) else { return missing() };
+            match body.get("cmd_id").and_then(|v| v.as_i64()) {
+                Some(cmd_id) => connections.notify_response(&device_id, cmd_id, &message),
+                None => connections.send_to_controllers(&device_id, &message).await,
+            }
+            ("200 OK", r#"{"ok":true}"#.into())
+        }
+        ("POST", "/internal/sse") => {
+            let (Some(device_id), Some(event)) = (device_id, text("event")) else { return missing() };
+            let delivered = connections.send_sse_event(&device_id, &event).await;
+            ("200 OK", serde_json::json!({ "delivered": delivered }).to_string())
+        }
+        ("POST", "/internal/evict") => {
+            let Some(device_id) = device_id else { return missing() };
+            let evicted = match text("channel").as_deref() {
+                Some("sse") => connections.evict_sse(&device_id).await,
+                _ => connections.evict_phone(&device_id).await,
+            };
+            ("200 OK", serde_json::json!({ "evicted": evicted }).to_string())
+        }
+        ("POST", "/internal/drain") => {
+            let spread = body.get("spread_secs").and_then(|v| v.as_u64()).unwrap_or(60);
+            connections.start_drain(Duration::from_secs(spread));
+            let counts = connections.counts().await;
+            ("200 OK", serde_json::json!({ "draining": true, "spread_secs": spread, "counts": counts }).to_string())
+        }
+        ("GET", "/internal/stats") => {
+            let counts = connections.counts().await;
+            ("200 OK", serde_json::json!({ "draining": connections.is_draining(), "counts": counts }).to_string())
+        }
+        _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
+    }
+}
+
+/// Close frame sent to clients when the worker drains: 1012 "service restart",
+/// which tells them to reconnect.
+fn drain_close_frame() -> Message {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    Message::Close(Some(CloseFrame { code: CloseCode::Restart, reason: "worker draining, reconnect".into() }))
+}
+
 /// Handle a new connection: if it's a WebSocket upgrade, proceed; otherwise return HTTP 200.
 pub async fn handle_connection(
     stream: TcpStream,
@@ -127,13 +279,12 @@ pub async fn handle_connection(
 
     if !is_websocket {
         // Plain HTTP request — parse and route
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let (mut reader, mut writer) = stream.into_split();
 
-        // Read full request (peeked bytes + any remaining)
-        let mut full_buf = vec![0u8; 65536];
-        let n = reader.read(&mut full_buf).await.unwrap_or(0);
-        let raw = String::from_utf8_lossy(&full_buf[..n]);
+        // Read the whole request: headers, then Content-Length bytes of body.
+        // Forwarded command responses carry screenshots, far bigger than one read.
+        let raw = read_http_request(&mut reader).await;
         let parsed = parse_http_request(&raw);
 
         match (parsed.method.as_str(), parsed.path.as_str()) {
@@ -141,7 +292,11 @@ pub async fn handle_connection(
                 handle_sse(writer, addr, &parsed, connections, auth, state.clone()).await;
             }
             ("POST", "/notify") => {
-                handle_notify(writer, addr, &parsed.body, &parsed.headers, connections, auth).await;
+                handle_notify(writer, addr, &parsed.body, &parsed.headers, connections, auth, state.clone()).await;
+            }
+            (method, path) if path.starts_with("/internal/") => {
+                let (status, body) = handle_internal(method, path, &parsed, addr, &connections, &auth).await;
+                write_json(&mut writer, status, &body).await;
             }
             ("OPTIONS", "/events") | ("OPTIONS", "/notify") => {
                 let response = "HTTP/1.1 204 No Content\r\n\
@@ -341,7 +496,10 @@ async fn handle_phone_connection(
     connections: Arc<Connections>,
 ) {
     // Register in Connections (in-memory) — replaces any existing connection for this device_id
-    let mut cmd_rx = connections.register_phone(device_id).await;
+    // Close any connection this device still has on another worker, so commands
+    // have exactly one place to go.
+    state.evict_elsewhere(device_id, "ws").await;
+    let (phone_reg, mut cmd_rx) = connections.register_phone(device_id).await;
 
     // Register in state backend
     if let Err(e) = state.register_connection(device_id).await {
@@ -350,6 +508,9 @@ async fn handle_phone_connection(
     if let Err(e) = state.set_presence(device_id, "ws").await {
         warn!(device_id, "failed to set ws presence: {e}");
     }
+    state
+        .forward_to_controllers(device_id, None, &crate::connections::phone_status_event("phone_status", true))
+        .await;
 
     // Send auth_ok
     let server_ack = state.get_last_ack(device_id).await.unwrap_or(0);
@@ -357,7 +518,7 @@ async fn handle_phone_connection(
     let auth_ok = ServerMessage::auth_ok(resume_from);
     let json = serde_json::to_string(&auth_ok).unwrap();
     if ws_tx.send(Message::Text(json.into())).await.is_err() {
-        connections.unregister_phone(device_id).await;
+        connections.unregister_phone(device_id, phone_reg).await;
         return;
     }
 
@@ -370,7 +531,7 @@ async fn handle_phone_connection(
                 let json = serde_json::to_string(&cmd).unwrap();
                 if ws_tx.send(Message::Text(json.into())).await.is_err() {
                     error!(device_id, "failed to replay command");
-                    connections.unregister_phone(device_id).await;
+                    connections.unregister_phone(device_id, phone_reg).await;
                     return;
                 }
             }
@@ -383,9 +544,18 @@ async fn handle_phone_connection(
     // Main connection loop
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
     let mut last_pong = tokio::time::Instant::now();
+    let drain = connections.drain_signal(device_id);
+    tokio::pin!(drain);
 
     loop {
         tokio::select! {
+            // Worker is draining: close so the phone reconnects to another worker
+            _ = &mut drain => {
+                info!(device_id, "draining: closing phone connection");
+                let _ = ws_tx.send(drain_close_frame()).await;
+                break;
+            }
+
             // Incoming message from phone
             msg = ws_rx.next() => {
                 match msg {
@@ -403,8 +573,9 @@ async fn handle_phone_connection(
                                 if let Err(e) = state.store_response(device_id, resp.id, &resp_json).await {
                                     warn!(device_id, "failed to store response: {e}");
                                 }
-                                // Notify controllers via broadcast
+                                // Notify controllers via broadcast, and on other workers
                                 connections.notify_response(device_id, resp.id, &resp_json);
+                                state.forward_to_controllers(device_id, Some(resp.id), &resp_json).await;
                                 // Also process as an ack
                                 if let Err(e) = state.process_ack(device_id, resp.id).await {
                                     warn!(device_id, "failed to process response ack: {e}");
@@ -437,10 +608,20 @@ async fn handle_phone_connection(
             }
 
             // External command to send to phone (from controllers via Connections)
-            Some(cmd_json) = cmd_rx.recv() => {
-                if ws_tx.send(Message::Text(cmd_json.into())).await.is_err() {
-                    error!(device_id, "failed to send command to phone");
-                    break;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(cmd_json) => {
+                        if ws_tx.send(Message::Text(cmd_json.into())).await.is_err() {
+                            error!(device_id, "failed to send command to phone");
+                            break;
+                        }
+                    }
+                    None => {
+                        // A newer connection for this device replaced or evicted us
+                        info!(device_id, "phone connection superseded, closing");
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
                 }
             }
 
@@ -460,12 +641,20 @@ async fn handle_phone_connection(
         }
     }
 
-    // Cleanup
-    connections.unregister_phone(device_id).await;
-    let _ = state.clear_presence(device_id, "ws").await;
-    connections.remove_version(device_id).await;
-    if let Err(e) = state.unregister_connection(device_id).await {
-        error!(device_id, "failed to unregister: {e}");
+    // Cleanup. A superseded connection leaves registry, presence and version
+    // to its successor.
+    if connections.unregister_phone(device_id, phone_reg).await {
+        let _ = state.clear_presence(device_id, "ws").await;
+        connections.remove_version(device_id).await;
+        if let Err(e) = state.unregister_connection(device_id).await {
+            error!(device_id, "failed to unregister: {e}");
+        }
+        // Tell remote controllers, unless the phone already reconnected elsewhere
+        if !state.phone_connected_elsewhere(device_id).await {
+            state
+                .forward_to_controllers(device_id, None, &crate::connections::phone_status_event("phone_status", false))
+                .await;
+        }
     }
     let _ = ws_tx.close().await;
     info!(%addr, device_id, "phone disconnected");
@@ -487,11 +676,13 @@ async fn handle_controller_connection(
     connections: Arc<Connections>,
     usage: Arc<dyn UsageBackend>,
 ) {
-    // Check if phone is connected
-    let phone_connected = connections.is_phone_connected(target_device_id).await;
+    // Check if phone is connected, here or on another worker
+    let phone_here = connections.is_phone_connected(target_device_id).await;
+    let phone_connected = phone_here || state.phone_connected_elsewhere(target_device_id).await;
 
     // Check cross-version compatibility between controller and target phone
-    if phone_connected {
+    // (versions are only known for phones on this worker)
+    if phone_here {
         if let Some(phone_version) = connections.get_version(target_device_id).await {
             if let Err(msg) = check_version_compatible(&phone_version) {
                 // The phone on the other end is outdated
@@ -523,8 +714,9 @@ async fn handle_controller_connection(
         }
     }
 
-    // Register controller
+    // Register controller, and tell the cluster responses for this device go here too
     let mut event_rx = connections.register_controller(target_device_id).await;
+    state.watch_device(target_device_id).await;
 
     // Subscribe to response broadcast
     let mut response_rx = connections.subscribe_responses();
@@ -542,9 +734,17 @@ async fn handle_controller_connection(
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
     let mut last_pong = tokio::time::Instant::now();
     let target_device_id_owned = target_device_id.to_string();
+    let drain = connections.drain_signal(&format!("ctrl:{}:{addr}", target_device_id));
+    tokio::pin!(drain);
 
     loop {
         tokio::select! {
+            _ = &mut drain => {
+                info!(device_id, "draining: closing controller connection");
+                let _ = ws_tx.send(drain_close_frame()).await;
+                break;
+            }
+
             // Incoming message from controller
             msg = ws_rx.next() => {
                 match msg {
@@ -571,7 +771,8 @@ async fn handle_controller_connection(
                                     Ok(command) => {
                                         // Send command to phone via Connections
                                         let cmd_json = serde_json::to_string(&command).unwrap();
-                                        let sent = connections.send_to_phone(&target_device_id_owned, &cmd_json).await;
+                                        let sent = connections.send_to_phone(&target_device_id_owned, &cmd_json).await
+                                            || state.forward_to_phone(&target_device_id_owned, &cmd_json).await;
 
                                         if !sent {
                                             // Phone not connected — command is queued
@@ -647,6 +848,7 @@ async fn handle_controller_connection(
                 if ws_tx.send(Message::Text(json.into())).await.is_err() {
                     break;
                 }
+                state.watch_device(&target_device_id_owned).await;
             }
         }
     }
@@ -654,8 +856,12 @@ async fn handle_controller_connection(
     // Flush any buffered usage data for this controller's API key
     usage.flush_key(api_key).await;
 
-    // Cleanup — note: we can't easily get the pointer to unregister a specific controller,
-    // but the channel will be dropped which effectively removes it
+    // Cleanup: dropping the receiver closes this controller's channel; if it was
+    // the last controller here for the device, stop receiving its forwards.
+    drop(event_rx);
+    if !connections.has_live_controllers(&target_device_id_owned).await {
+        state.unwatch_device(&target_device_id_owned).await;
+    }
     let _ = ws_tx.close().await;
     info!(%addr, device_id, "controller disconnected");
 }
@@ -749,7 +955,8 @@ async fn handle_sse(
         return;
     }
 
-    // Register SSE client
+    // Register SSE client (closing any stream it still has on another worker)
+    state.evict_elsewhere(&device_id, "sse").await;
     let (sse_id, mut event_rx) = connections.register_sse(&device_id).await;
     if let Err(e) = state.set_presence(&device_id, "sse").await {
         warn!(%device_id, "failed to set sse presence: {e}");
@@ -757,9 +964,16 @@ async fn handle_sse(
 
     // Stream loop
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    let drain = connections.drain_signal(&format!("sse:{device_id}"));
+    tokio::pin!(drain);
 
     loop {
         tokio::select! {
+            // Draining: end the stream; the client reconnects to another worker
+            _ = &mut drain => {
+                info!(%device_id, "draining: closing SSE stream");
+                break;
+            }
             event = event_rx.recv() => {
                 match event {
                     Some(data) => {
@@ -797,6 +1011,7 @@ async fn handle_notify(
     headers: &HashMap<String, String>,
     connections: Arc<Connections>,
     auth: Arc<dyn AuthBackend>,
+    state: Arc<dyn StateBackend>,
 ) {
     use tokio::io::AsyncWriteExt;
 
@@ -866,7 +1081,10 @@ async fn handle_notify(
     // the live connection and can replay in-flight commands (running them
     // twice). Skip it.
     let is_connect = parsed.get("type").and_then(|v| v.as_str()) == Some("connect");
-    if is_connect && connections.is_phone_connected(&device_id).await {
+    if is_connect
+        && (connections.is_phone_connected(&device_id).await
+            || state.phone_connected_elsewhere(&device_id).await)
+    {
         info!(%addr, %device_id, "skipping connect wake-up: phone already connected");
         let resp_body = r#"{"ok":true,"skipped":"already connected"}"#;
         let resp = format!(
@@ -878,7 +1096,8 @@ async fn handle_notify(
         return;
     }
 
-    let sent = connections.send_sse_event(&device_id, &event).await;
+    let sent = connections.send_sse_event(&device_id, &event).await
+        || state.forward_sse(&device_id, &event).await;
 
     let (status, resp_body) = if sent {
         info!(%addr, %device_id, "SSE event delivered via /notify");

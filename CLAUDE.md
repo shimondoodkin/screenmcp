@@ -100,6 +100,9 @@ Device registration via API persists back to this file. Empty `allowed` list = a
 - **Worker replaces** (not rejects) duplicate phone connections — drops old channel seamlessly
 - **3-second cooldown** between disconnect/reconnect for same device_id
 - **Heartbeat**: server pings every 30s, drops after 60s no pong
+- **One connection per device**: a new phone WebSocket (or SSE stream) replaces the old one, which is closed; its cleanup can't unregister the successor
+- **Several workers** (cloud): `StateBackend` cluster hooks forward commands, responses, phone_status and SSE wake-ups worker-to-worker over `POST /internal/*` (Bearer = notify secret, refused if `X-Forwarded-For` is present). Presence keys name the worker holding each device
+- **Safe drain**: `POST /internal/drain {spread_secs}` closes every connection at a random moment within the spread (close code 1012) so clients reconnect elsewhere; `GET /internal/stats` shows what's left
 
 ## Deployment
 
