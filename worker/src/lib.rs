@@ -152,4 +152,42 @@ pub trait StateBackend: Send + Sync + 'static {
     async fn clear_presence(&self, _device_id: &str, _channel: &str) -> Result<(), BackendError> {
         Ok(())
     }
+
+    // -- Cluster: several workers behind one load balancer --------------------
+    //
+    // A phone and the controller driving it may land on different workers.
+    // These hooks let a worker reach the worker that holds the other side.
+    // The single-worker default does nothing, and every hook is best effort:
+    // commands also sit in the pending queue and are replayed on reconnect.
+
+    /// True if the phone has a WebSocket open on another worker.
+    async fn phone_connected_elsewhere(&self, _device_id: &str) -> bool {
+        false
+    }
+
+    /// Deliver a command (JSON) to the phone if another worker holds it.
+    /// Returns true if that worker accepted it for its phone.
+    async fn forward_to_phone(&self, _device_id: &str, _message: &str) -> bool {
+        false
+    }
+
+    /// Deliver a phone message to controllers watching `device_id` on other
+    /// workers: a command response (`cmd_id` set) or an event (`cmd_id` None).
+    async fn forward_to_controllers(&self, _device_id: &str, _cmd_id: Option<i64>, _message: &str) {}
+
+    /// Deliver an SSE event to the device if another worker holds its stream.
+    async fn forward_sse(&self, _device_id: &str, _event: &str) -> bool {
+        false
+    }
+
+    /// The device is connecting `channel` ("ws" or "sse") here: close any such
+    /// connection it still has on another worker.
+    async fn evict_elsewhere(&self, _device_id: &str, _channel: &str) {}
+
+    /// Record that a controller on this worker watches `device_id`, so the
+    /// phone's worker forwards responses here. Refreshed on every heartbeat.
+    async fn watch_device(&self, _device_id: &str) {}
+
+    /// Called when the last controller on this worker for `device_id` leaves.
+    async fn unwatch_device(&self, _device_id: &str) {}
 }
