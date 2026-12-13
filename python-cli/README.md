@@ -84,6 +84,7 @@ protocol and command set and reuses this CLI's handlers for the actual control.
 
     pip install -e ".[gui]"          # gui extra = tray icon (pystray); tkinter ships with Python
     screenmcp-desktop --api-key pk_...                # headless; key is saved for next time
+    SCREENMCP_API_KEY=pk_... screenmcp-desktop        # same, without the key in the process list
     screenmcp-desktop --gui                           # tray icon + settings window
     screenmcp-desktop --login                         # get a key via Google sign-in in the browser
 
@@ -105,12 +106,16 @@ Self-hosted (open-source server) mode, matching the other clients' settings:
 
 In this mode it only connects when the server sends an SSE `connect` event.
 
+Disconnect (tray or window) keeps the computer offline until you click Connect: wake-ups
+from controllers are ignored meanwhile. The config file is written owner-only (0600)
+because it holds the API key.
+
 Config is **shared with the compiled client**: `config.toml` under
 `%APPDATA%\screenmcp\` (Windows), `~/Library/Application Support/screenmcp/` (macOS) or
 `~/.config/screenmcp/` (Linux). Running both at once with the same config means two
 connections for one device ID; the worker keeps the newest. Use `--config other.toml`
 to run them side by side as separate devices. `--show-config` prints the path, device
-ID and mode. Logs go to stderr and `screenmcp-python.log` next to the config.
+ID and mode. Logs go to stderr and `screenmcp-python.log` next to the config (rotated at 1 MB, 3 kept).
 
 GUI notes: on Linux the tray needs a system tray (AppIndicator via `python3-gi`, or an
 X11 tray); with the plain X11 backend there is no tray menu, so clicking the icon opens

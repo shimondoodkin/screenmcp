@@ -540,10 +540,14 @@ def cmd_focus_window(args):
                 target[0].restore()
     elif IS_MAC:
         import subprocess
-        subprocess.run(["osascript", "-e",
-                        f'tell application "System Events" to set frontmost of '
-                        f'(first process whose name contains "{win["title"]}") to true'],
-                       check=False)
+        # The title goes in as an argument, never into the script text: window titles come
+        # from other apps (a web page sets its own), and a quote in one would let it run
+        # arbitrary AppleScript, including "do shell script".
+        script = ('on run argv\n'
+                  'tell application "System Events" to set frontmost of '
+                  '(first process whose name contains (item 1 of argv)) to true\n'
+                  'end run')
+        subprocess.run(["osascript", "-e", script, win["title"]], check=False)
     elif IS_LINUX:
         import subprocess
         subprocess.run(["wmctrl", "-a", win["title"]], check=False)
