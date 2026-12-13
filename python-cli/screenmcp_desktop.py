@@ -43,9 +43,9 @@ from typing import Any, Callable, Dict, Optional
 
 import screenmcp_cli as cli
 
-VERSION = "0.1.0"
+VERSION = "0.3.9"  # set from the release tag by .github/workflows/release.yml
 DEFAULT_API_URL = "https://api.screenmcp.com"
-SIGN_IN_URL = "https://screenmcp.com/auth/desktop?port={port}"
+SIGN_IN_URL = "https://screenmcp.com/auth/desktop?port={port}&state={state}"
 WEBSITE_URL = "https://screenmcp.com"
 DASHBOARD_URL = "https://screenmcp.com/dashboard"
 
@@ -188,7 +188,9 @@ def platform_name() -> str:
 
 # === HTTP API ================================================================
 class ApiError(Exception):
-    pass
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable  # network trouble or a 5xx: worth trying again later
 
 
 def _http_json(method: str, url: str, token: str, body: Optional[dict] = None, timeout: float = 20) -> dict:
@@ -203,9 +205,9 @@ def _http_json(method: str, url: str, token: str, body: Optional[dict] = None, t
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:300]
-        raise ApiError(f"{method} {url} -> HTTP {e.code}: {detail}") from None
+        raise ApiError(f"{method} {url} -> HTTP {e.code}: {detail}", retryable=e.code >= 500) from None
     except (urllib.error.URLError, OSError) as e:
-        raise ApiError(f"{method} {url} failed: {e}") from None
+        raise ApiError(f"{method} {url} failed: {e}", retryable=True) from None
     try:
         return json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
@@ -220,6 +222,28 @@ def register_device(cfg: Config) -> dict:
         "platform": platform_name(),
         "role": "phone",
     })
+
+
+def register_with_retry(cfg: Config, stop: threading.Event, max_delay: float = 300) -> None:
+    """Register, retrying network failures with backoff until it works or `stop` is set.
+    A client started at boot often has no network yet; without a retry a new device
+    would stay unregistered (and invisible to list_devices) until the next restart."""
+    delay = 5.0
+    while not stop.is_set():
+        try:
+            info = register_device(cfg)
+            number = info.get("device_number")
+            log.info("registered device %s%s (%s)", cfg.device_id,
+                     f" as #{number}" if number is not None else "", cfg.effective_device_name())
+            return
+        except ApiError as e:
+            if not e.retryable:
+                log.warning("device registration failed: %s", e)
+                return
+            log.warning("device registration failed (%s), retrying in %ss", e, int(delay))
+        if stop.wait(delay):
+            return
+        delay = min(delay * 2, max_delay)
 
 
 def unregister_device(cfg: Config) -> dict:
@@ -266,6 +290,19 @@ def parse_sse_block(block: str) -> Optional[dict]:
 
 # === COMMAND EXECUTION =======================================================
 class CommandError(Exception):
+    pass
+
+
+# Close code the worker uses when a newer connection for the same device_id took over
+# (SSE gets a final {"type":"replaced"} event instead). Reconnecting would take it back,
+# and the two clients would knock each other off forever, so we stop. 1012 (worker
+# draining) is an ordinary close: we reconnect.
+REPLACED_CLOSE_CODE = 4001
+REPLACED_MESSAGE = ("Another ScreenMCP client connected with this device ID (often the compiled app "
+                    "using the same config file), so this one went offline. Click Connect to take over.")
+
+
+class Replaced(Exception):
     pass
 
 
@@ -398,7 +435,7 @@ class DeviceClient:
         self.worker_url = ""
         self.commands_handled = 0
         self.last_ack = 0                 # highest command id acked; sent on reconnect
-        self._recent = OrderedDict()      # (id, cmd, params) -> response, for replay dedupe
+        self._recent = OrderedDict()      # (id, cmd, params) -> (time, response), for replay dedupe
         self._lock = threading.Lock()
         self._gen = 0                     # bumps on every connect/disconnect; stale threads exit
         self._ws = None
@@ -407,6 +444,7 @@ class DeviceClient:
         self._sse_resp = None             # open SSE response, closed on stop so the next one starts clean
         self.last_error = ""              # latest connection/SSE problem, for the GUI; "" once connected
         self._paused = False              # user chose Disconnect: ignore wake-ups until Connect
+        self._sse_off = False             # SSE stopped because another client replaced us
         self._last_heard = 0.0            # monotonic time of the last ping/command from the worker
         self._jobs: "queue.Queue[dict]" = queue.Queue()  # commands waiting for the executor
         self._executor: Optional[threading.Thread] = None
@@ -428,6 +466,7 @@ class DeviceClient:
     def start(self) -> None:
         self._stopped.clear()
         self._paused = False
+        self._sse_off = False
         if not self.cfg.is_ready():
             self._set_status("Error: not configured (set an API key)")
             return
@@ -460,6 +499,9 @@ class DeviceClient:
     def connect(self, ws_url: Optional[str] = None, auto_reconnect: bool = True) -> None:
         """Connect (the user's Connect). Ends a Disconnect, so wake-ups are accepted again."""
         self._paused = False
+        if self._sse_off and not self._stopped.is_set():
+            self._sse_off = False
+            self._start_sse()
         self._connect(ws_url, auto_reconnect)
 
     def _connect(self, ws_url: Optional[str] = None, auto_reconnect: bool = True) -> None:
@@ -475,7 +517,18 @@ class DeviceClient:
         """Go offline until connect() or a restart. SSE wake-ups are ignored meanwhile:
         otherwise the next controller request would silently undo the user's Disconnect."""
         self._paused = True
+        self.last_error = ""
         self._drop()
+
+    def _on_replaced(self, where: str, reason: str) -> None:
+        """Another client took this device ID: go offline and stay there until Connect."""
+        log.warning("%s replaced by another connection for device %s (%s); not reconnecting",
+                    where, self.cfg.device_id, reason or "no reason given")
+        self.last_error = REPLACED_MESSAGE  # first, so anyone who sees paused also sees why
+        self._paused = True
+        self._sse_off = True
+        self._sse_gen += 1    # ends our SSE loop
+        self._drop()          # also refreshes the tray/window
 
     def _drop(self) -> None:
         with self._lock:
@@ -508,6 +561,10 @@ class DeviceClient:
                 url = to_ws_url(ws_url or self.cfg.worker_url or discover_worker(self.cfg))
                 if self._serve(gen, url):
                     attempt = 0  # was authenticated: reset backoff
+            except Replaced as e:
+                if self._current(gen):
+                    self._on_replaced("connection", str(e))
+                return
             except Exception as e:
                 log.warning("connection error: %s", e)
                 if self._current(gen):
@@ -548,6 +605,8 @@ class DeviceClient:
                 self._command_loop(gen, ws)
                 return True
             except ConnectionClosed as e:
+                if e.rcvd is not None and e.rcvd.code == REPLACED_CLOSE_CODE:
+                    raise Replaced(e.rcvd.reason) from None
                 log.info("websocket closed: %s", e)
                 return self.status == CONNECTED
             finally:
@@ -627,6 +686,7 @@ class DeviceClient:
                 log.warning("couldn't send the result of command id=%s: %s", msg.get("id"), e)
 
     RECENT_COMMANDS = 64
+    RECENT_MAX_AGE = 600  # s; replays come right after a reconnect, so older entries only risk stale answers
     MAX_CACHED_RESPONSE = 64 * 1024  # big results come from read-only commands; re-running is harmless
 
     def handle_command(self, msg: dict) -> dict:
@@ -640,7 +700,8 @@ class DeviceClient:
         cmd_id, cmd, params = msg["id"], msg["cmd"], msg.get("params")
         key = (cmd_id, cmd, json.dumps(params, sort_keys=True))
         with self._lock:
-            cached = self._recent.get(key)
+            hit = self._recent.get(key)
+        cached = hit[1] if hit and time.monotonic() - hit[0] < self.RECENT_MAX_AGE else None
         if cached is not None:
             log.info("command id=%s cmd=%s already ran, resending its result", cmd_id, cmd)
             return cached
@@ -648,7 +709,7 @@ class DeviceClient:
         resp = self.runner.execute(cmd_id, cmd, params)
         with self._lock:
             if len(json.dumps(resp)) <= self.MAX_CACHED_RESPONSE:
-                self._recent[key] = resp
+                self._recent[key] = (time.monotonic(), resp)
             while len(self._recent) > self.RECENT_COMMANDS:
                 self._recent.popitem(last=False)
             if isinstance(cmd_id, int):
@@ -714,10 +775,13 @@ class DeviceClient:
                     continue
                 event = parse_sse_block("\n".join(block))
                 block = []
-                if event:
+                if event and sse_gen == self._sse_gen:  # a stream we already replaced says nothing
                     self._on_sse_event(event)
 
     def _on_sse_event(self, event: dict) -> None:
+        if event.get("type") == "replaced":
+            self._on_replaced("event stream", event.get("reason", ""))
+            return
         if event.get("type") != "connect":
             return
         target = event.get("target_device_id", "")
@@ -745,17 +809,23 @@ def browser_sign_in(cfg: Config, timeout: float = 300,
     """Open screenmcp.com/auth/desktop; the page redirects to a local callback with an API key.
     Same flow as windows/src/auth.rs. Runs in a background thread."""
     result: Dict[str, str] = {}
+    # The page sends this back with the key. Without the check, any web page that found
+    # the port could redirect here with its own key and take over this computer.
+    state = secrets.token_urlsafe(24)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             token = (qs.get("token") or [""])[0]
-            ok = parsed.path == "/callback" and bool(token)
+            state_ok = secrets.compare_digest((qs.get("state") or [""])[0], state)
+            ok = parsed.path == "/callback" and bool(token) and state_ok
             if ok:
                 result["token"], result["email"] = token, (qs.get("email") or [""])[0]
             body = ("<h2 style='color:#2e7d32'>&#10004; Signed in. You can close this tab.</h2>" if ok
-                    else "<h2 style='color:#c62828'>Sign-in failed. No token received.</h2>")
+                    else "<h2 style='color:#c62828'>Sign-in failed. No token received.</h2>" if not token
+                    else "<h2 style='color:#c62828'>Sign-in failed. This link didn't come from this app's "
+                         "sign-in; start it again from the app.</h2>")
             # Take the key out of the address bar and tab title right away.
             page = ("<!DOCTYPE html><html><head><title>ScreenMCP sign-in</title>"
                     "<script>history.replaceState(null,'','/done')</script></head>"
@@ -770,7 +840,7 @@ def browser_sign_in(cfg: Config, timeout: float = 300,
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 1
-    url = SIGN_IN_URL.format(port=server.server_address[1])
+    url = SIGN_IN_URL.format(port=server.server_address[1], state=state)
 
     def run():
         log.info("opening browser for sign-in: %s", url)
@@ -900,7 +970,7 @@ def run_gui(client: DeviceClient) -> None:
         elif not cfg.is_ready():
             detail = "Sign in with your ScreenMCP account to put this computer online."
         elif client.paused:
-            detail = "You disconnected this computer. Click Connect to put it online again."
+            detail = client.last_error or "You disconnected this computer. Click Connect to put it online again."
         elif client.last_error:
             detail = f"Problem: {client.last_error}"
         elif cfg.opensource:
@@ -1272,16 +1342,11 @@ def main(argv: Optional[list] = None) -> int:
                   "Stop it, or use --config other.toml to run a second device.", cfg.path, cfg.device_id)
         return 3
 
-    if cfg.is_ready() and not args.no_register:
-        try:
-            info = register_device(cfg)
-            number = info.get("device_number")
-            log.info("registered device %s%s (%s)", cfg.device_id,
-                     f" as #{number}" if number is not None else "", cfg.effective_device_name())
-        except ApiError as e:
-            log.warning("device registration failed: %s", e)
-
     client = DeviceClient(cfg)
+    if cfg.is_ready() and not args.no_register:
+        # Daemon thread: it ends with the process; the Event only exists for tests/embedding.
+        threading.Thread(target=register_with_retry, args=(cfg, threading.Event()),
+                         name="register", daemon=True).start()
     if args.gui:
         run_gui(client)
         return 0
@@ -1291,12 +1356,16 @@ def main(argv: Optional[list] = None) -> int:
         return 2
     client.start()
     try:
-        while True:
-            time.sleep(3600)
+        while client.last_error != REPLACED_MESSAGE:
+            time.sleep(1)
     except KeyboardInterrupt:
         log.info("shutting down")
         client.stop()
-    return 0
+        return 0
+    # Headless there is no Connect button, so exit rather than sit offline forever.
+    log.error("%s Exiting.", REPLACED_MESSAGE.replace(" Click Connect to take over.", ""))
+    client.stop()
+    return 4
 
 
 if __name__ == "__main__":

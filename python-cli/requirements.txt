@@ -1,0 +1,11 @@
+# Runtime dependencies for running screenmcp_cli.py / screenmcp_desktop.py directly
+# (pip install -r requirements.txt). Same list as pyproject.toml.
+mss
+pynput
+Pillow
+pyperclip
+pygetwindow; sys_platform == 'win32'
+comtypes; sys_platform == 'win32'
+websockets>=13
+tomli; python_version < '3.11'
+# Optional: pystray (tray icon for --gui), opencv-python (camera), simpleaudio (raw PCM audio)

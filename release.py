@@ -35,6 +35,9 @@ VERSION_FILES = [
     ("sdk/typescript/package.json", r'"version": ".*?"', '"version": "{version}"'),
     # Python SDK
     ("sdk/python/pyproject.toml", r'^version = ".*"', 'version = "{version}"'),
+    # Python CLI + open-source desktop client
+    ("python-cli/pyproject.toml", r'^version = ".*"', 'version = "{version}"'),
+    ("python-cli/screenmcp_desktop.py", r'^VERSION = "[^"]*"', 'VERSION = "{version}"'),
     # Android app
     ("app/build.gradle.kts", r'versionName = ".*"', 'versionName = "{version}"'),
 ]

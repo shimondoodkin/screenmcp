@@ -39,6 +39,10 @@ pub async fn run_sse_listener(
         .await;
 
         match result {
+            SseResult::Replaced => {
+                warn!("SSE: replaced by another stream for this device; stopping");
+                return;
+            }
             SseResult::Shutdown => {
                 info!("SSE: shutdown requested, stopping listener");
                 return;
@@ -72,6 +76,8 @@ pub async fn run_sse_listener(
 
 enum SseResult {
     Shutdown,
+    /// Another stream for this device replaced ours; don't reconnect.
+    Replaced,
     /// Successfully connected then lost connection (reset backoff).
     Connected,
     /// Failed to connect (increase backoff).
@@ -135,6 +141,7 @@ async fn run_sse_connection(
 
                                 if let Some(action) = parse_sse_event(&event_block, device_id) {
                                     match action {
+                                        SseAction::Replaced => return SseResult::Replaced,
                                         SseAction::ConnectToWorker(ws_url) => {
                                             info!("SSE: received connect event, wsUrl={ws_url}");
                                             let _ = ws_cmd_tx.send(WsCommand::ConnectToWorker(ws_url)).await;
@@ -163,6 +170,7 @@ async fn run_sse_connection(
 
 enum SseAction {
     ConnectToWorker(String),
+    Replaced,
 }
 
 /// Call POST {api_url}/api/discover to get worker URL, convert to SSE endpoint.
@@ -244,6 +252,7 @@ fn parse_sse_event(block: &str, my_device_id: &str) -> Option<SseAction> {
                 None
             }
         }
+        "replaced" => Some(SseAction::Replaced),
         _ => {
             info!("SSE: ignoring event type: {event_type}");
             None

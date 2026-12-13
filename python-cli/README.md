@@ -1,7 +1,17 @@
 # ScreenMCP — Python CLI and open-source desktop client
 
-A single-file MCP server that controls **this** computer's desktop directly over
-stdio. No worker, no relay, no auth, no network. Windows, macOS, Linux.
+Two small programs in plain Python, for Windows, macOS and Linux:
+
+- **`screenmcp_desktop.py`**: the open-source desktop client. It connects this computer
+  to your ScreenMCP account (or a self-hosted `mcp-server`) so an AI assistant can see and
+  control it remotely, the same way the compiled tray app does. Read it before you run it.
+  It talks only to the ScreenMCP API and relay you configure. It listens locally only
+  during browser sign-in, on 127.0.0.1. See [Cloud client](#cloud-client-screenmcp_desktoppy-open-source-alternative-to-the-compiled-app).
+- **`screenmcp_cli.py`**: a local stdio MCP server that controls **this** computer directly.
+  No worker, no relay, no auth, no network.
+
+Download `screenmcp-python-vX.Y.Z.zip` (or the wheel) from
+[GitHub releases](https://github.com/shimondoodkin/screenmcp/releases), or use this folder.
 
 ## Install
 
