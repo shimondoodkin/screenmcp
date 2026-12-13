@@ -77,7 +77,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("api_url", apiUrl)
                 putExtra("firebase_mode", true)
             }
-            startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(this, intent)
         }
     }
 
@@ -109,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         setupUserInfo()
         setupAccessibilityButton()
         setupPermissionsButton()
+        setupScreenCaptureButton()
         setupRegistration()
         setupStartOnBoot()
         setupScreenshotButton()
@@ -142,6 +143,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         handler.post(statusChecker)
         updatePermissionsButton(findViewById(R.id.btnEnablePermissions))
+        updateScreenCaptureButton()
     }
 
     override fun onPause() {
@@ -255,6 +257,49 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PERMISSIONS_REQUEST_CODE = 1001
+    }
+
+    // --- Screen capture (Android 7–10 MediaProjection fallback) ---
+
+    private val screenCaptureLauncher =
+        registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+            if (result.resultCode == RESULT_OK && data != null) {
+                ScreenCaptureService.start(this, result.resultCode, data)
+                log("Screen capture allowed")
+                handler.postDelayed({ updateScreenCaptureButton() }, 500)
+            } else {
+                log("Screen capture denied")
+            }
+        }
+
+    private fun setupScreenCaptureButton() {
+        val btn = findViewById<Button>(R.id.btnScreenCapture)
+        if (!ScreenCapture.isNeeded) {
+            btn.visibility = View.GONE
+            return
+        }
+        btn.visibility = View.VISIBLE
+        btn.setOnClickListener {
+            try {
+                screenCaptureLauncher.launch(ScreenCapture.createPermissionIntent(this))
+            } catch (e: Exception) {
+                log("Screen capture not available: ${e.message}")
+            }
+        }
+        updateScreenCaptureButton()
+    }
+
+    private fun updateScreenCaptureButton() {
+        if (!ScreenCapture.isNeeded) return
+        val btn = findViewById<Button>(R.id.btnScreenCapture)
+        if (ScreenCapture.isActive) {
+            btn.text = "Screen Capture: Active"
+            btn.isEnabled = false
+        } else {
+            btn.text = "Allow Screen Capture (needed for screenshots on Android 10 and older)"
+            btn.isEnabled = true
+        }
     }
 
     private fun setupPermissionsButton() {

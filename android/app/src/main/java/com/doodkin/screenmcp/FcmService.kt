@@ -90,7 +90,7 @@ class FcmService : FirebaseMessagingService() {
                     putExtra(ConnectionService.EXTRA_TOKEN, idToken)
                     putExtra(ConnectionService.EXTRA_DEVICE_ID, getDeviceUUID())
                 }
-                startForegroundService(intent)
+                androidx.core.content.ContextCompat.startForegroundService(this, intent)
             }
         }
     }

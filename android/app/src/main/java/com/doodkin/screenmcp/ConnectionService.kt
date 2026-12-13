@@ -126,6 +126,7 @@ class ConnectionService : Service() {
     fun getStatus(): String = currentStatus
 
     private fun createNotificationChannel() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             "ScreenMCP Connection",

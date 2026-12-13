@@ -45,7 +45,7 @@ class BootReceiver : BroadcastReceiver() {
                 putExtra("user_id", userId)
                 putExtra("api_url", apiUrl)
             }
-            context.startForegroundService(sseIntent)
+            androidx.core.content.ContextCompat.startForegroundService(context, sseIntent)
         } else if (useSse) {
             // Firebase + SSE mode — need Firebase token
             startWithFirebaseToken(context, useSse = true)
@@ -74,7 +74,7 @@ class BootReceiver : BroadcastReceiver() {
                     putExtra("api_url", apiUrl)
                     putExtra("firebase_mode", true)
                 }
-                context.startForegroundService(intent)
+                androidx.core.content.ContextCompat.startForegroundService(context, intent)
             } else {
                 // Discover worker URL and connect
                 Thread {
@@ -98,7 +98,7 @@ class BootReceiver : BroadcastReceiver() {
                                     putExtra(ConnectionService.EXTRA_TOKEN, token)
                                     putExtra(ConnectionService.EXTRA_DEVICE_ID, deviceId)
                                 }
-                                context.startForegroundService(intent)
+                                androidx.core.content.ContextCompat.startForegroundService(context, intent)
                                 Log.i(TAG, "Started ConnectionService → $wsUrl")
                             }
                         }

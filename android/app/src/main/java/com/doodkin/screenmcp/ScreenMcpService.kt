@@ -18,10 +18,12 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -374,12 +376,117 @@ class ScreenMcpService : AccessibilityService() {
 
     // --- Screenshot ---
 
-    fun takeScreenshot(callback: TakeScreenshotCallback) {
+    /**
+     * Capture the screen as a software ARGB_8888 bitmap (caller recycles it).
+     * Android 11+: AccessibilityService.takeScreenshot. Android 7–10:
+     * MediaProjection via [ScreenCapture] (user must allow it in the app).
+     * The callback runs on the main thread.
+     */
+    fun captureScreen(callback: (Bitmap?, String?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            ScreenCapture.capture(callback)
+            return
+        }
         takeScreenshot(
             android.view.Display.DEFAULT_DISPLAY,
             mainExecutor,
-            callback
+            object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    try {
+                        val hwBuffer = result.hardwareBuffer
+                        val bitmap = Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
+                        if (bitmap == null) {
+                            hwBuffer.close()
+                            callback(null, "failed to create bitmap")
+                            return
+                        }
+                        val soft = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        bitmap.recycle()
+                        hwBuffer.close()
+                        callback(soft, null)
+                    } catch (e: Exception) {
+                        callback(null, e.message ?: "screenshot failed")
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    callback(null, "screenshot failed: $errorCode")
+                }
+            }
         )
+    }
+
+    // --- D-pad / key presses (Android TV remotes) ---
+
+    /**
+     * Press a key by name. Supports D-pad keys (up/down/left/right),
+     * center/enter/ok/select, back, home, recents/menu, notifications.
+     * Android 13+ uses the GLOBAL_ACTION_DPAD_* actions (real D-pad events).
+     * Older versions emulate them with accessibility focus navigation and
+     * ACTION_CLICK on the focused node. Returns null on success or an error.
+     */
+    fun pressKey(key: String): String? {
+        val k = key.trim().lowercase().removePrefix("dpad_").removePrefix("keycode_dpad_")
+        when (k) {
+            "back", "escape", "esc" -> return if (pressBack()) null else "back failed"
+            "home" -> return if (pressHome()) null else "home failed"
+            "recents", "menu", "app_switch" -> return if (pressRecents()) null else "recents failed"
+            "notifications" -> return if (performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)) null else "notifications failed"
+        }
+        val isCenter = k in setOf("center", "enter", "ok", "select", "return")
+        val direction = when (k) {
+            "up" -> View.FOCUS_UP
+            "down" -> View.FOCUS_DOWN
+            "left" -> View.FOCUS_LEFT
+            "right" -> View.FOCUS_RIGHT
+            else -> null
+        }
+        if (!isCenter && direction == null) return "unsupported key on android: $key"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val action = when (direction) {
+                View.FOCUS_UP -> GLOBAL_ACTION_DPAD_UP
+                View.FOCUS_DOWN -> GLOBAL_ACTION_DPAD_DOWN
+                View.FOCUS_LEFT -> GLOBAL_ACTION_DPAD_LEFT
+                View.FOCUS_RIGHT -> GLOBAL_ACTION_DPAD_RIGHT
+                else -> GLOBAL_ACTION_DPAD_CENTER
+            }
+            if (performGlobalAction(action)) return null
+        }
+        return if (isCenter) focusClick() else focusMove(direction!!)
+    }
+
+    private fun currentFocus(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+
+    private fun focusMove(direction: Int): String? {
+        val root = rootInActiveWindow ?: return "no active window"
+        val focused = currentFocus(root)
+        if (focused == null) {
+            val first = findFirstFocusable(root) ?: return "nothing focusable on screen"
+            return if (first.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) null else "focus failed"
+        }
+        val next = focused.focusSearch(direction) ?: return "no focusable element in that direction"
+        return if (next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) null else "focus failed"
+    }
+
+    private fun focusClick(): String? {
+        val root = rootInActiveWindow ?: return "no active window"
+        var node: AccessibilityNodeInfo? = currentFocus(root) ?: return "nothing focused"
+        // Click the nearest clickable ancestor (focus often lands on a child view).
+        while (node != null && !node.isClickable) node = node.parent
+        val target = node ?: currentFocus(root)!!
+        return if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) null else "click failed"
+    }
+
+    private fun findFirstFocusable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isFocusable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            findFirstFocusable(child)?.let { return it }
+        }
+        return null
     }
 
     // --- Scroll (finger drag gesture) ---
@@ -422,11 +529,7 @@ class ScreenMcpService : AccessibilityService() {
                         captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                         captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, 0)
 
-                        val sessionConfig = SessionConfiguration(
-                            SessionConfiguration.SESSION_REGULAR,
-                            listOf(OutputConfiguration(imageReader.surface)),
-                            cameraHandler::post,
-                            object : CameraCaptureSession.StateCallback() {
+                        val sessionCallback = object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
                                     imageReader.setOnImageAvailableListener({ reader ->
                                         val image = reader.acquireLatestImage()
@@ -457,8 +560,17 @@ class ScreenMcpService : AccessibilityService() {
                                     callback(null)
                                 }
                             }
-                        )
-                        camera.createCaptureSession(sessionConfig)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            camera.createCaptureSession(SessionConfiguration(
+                                SessionConfiguration.SESSION_REGULAR,
+                                listOf(OutputConfiguration(imageReader.surface)),
+                                cameraHandler::post,
+                                sessionCallback
+                            ))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            camera.createCaptureSession(listOf(imageReader.surface), sessionCallback, cameraHandler)
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "Camera capture error: ${e.message}")
                         camera.close()
@@ -514,7 +626,11 @@ class ScreenMcpService : AccessibilityService() {
 
     fun compressToWebP(bitmap: Bitmap, quality: Int): ByteArray {
         val baos = ByteArrayOutputStream()
-        if (quality >= 100) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // Pre-Android 11: legacy WEBP (quality 100 = lossless).
+            @Suppress("DEPRECATION")
+            bitmap.compress(Bitmap.CompressFormat.WEBP, quality.coerceIn(0, 100), baos)
+        } else if (quality >= 100) {
             bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, baos)
         } else {
             bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, baos)

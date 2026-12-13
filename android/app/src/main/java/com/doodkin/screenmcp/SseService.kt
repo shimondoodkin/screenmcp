@@ -56,7 +56,7 @@ class SseService : Service() {
                 putExtra("user_id", userId)
                 putExtra("api_url", apiUrl)
             }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
@@ -311,7 +311,7 @@ class SseService : Service() {
                 putExtra(ConnectionService.EXTRA_TOKEN, token)
                 putExtra(ConnectionService.EXTRA_DEVICE_ID, myDeviceId)
             }
-            startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(this, intent)
         }
     }
 
@@ -342,6 +342,7 @@ class SseService : Service() {
     }
 
     private fun createNotificationChannel() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             "ScreenMCP SSE",

@@ -61,6 +61,15 @@
             android:layout_marginBottom="8dp"
             style="?attr/materialButtonOutlinedStyle" />
 
+        <!-- Shown only on Android 10 and older (MediaProjection screenshot fallback) -->
+        <Button
+            android:id="@+id/btnScreenCapture"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Allow Screen Capture"
+            android:layout_marginBottom="8dp"
+            android:visibility="gone" />
+
         <!-- Registration Status -->
         <TextView
             android:id="@+id/tvRegistrationStatus"
