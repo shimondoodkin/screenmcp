@@ -1,3 +1,4 @@
+import os
 """Tests for screenmcp_desktop: config, protocol adapters, and a full relay round trip
 against an in-process fake worker (HTTP API + SSE + WebSocket)."""
 import json
@@ -157,6 +158,7 @@ class FakeWorker:
         from websockets.sync.server import serve
         self.token = token
         self.registered = []
+        self.discovers = []
         self.phone = None
         self.phone_ready = threading.Event()
         self.responses = []
@@ -182,6 +184,7 @@ class FakeWorker:
                     worker.registered.append(body)
                     return self._json(200, {"device_number": 1})
                 if self.path == "/api/discover":
+                    worker.discovers.append(body)
                     # The real worker serves WS and /events on one port; this fake splits them,
                     # so discover points either at the WS port or at the SSE (HTTP) port.
                     port = worker.http.server_address[1] if discover_http else worker.ws_port
@@ -261,10 +264,13 @@ def test_cloud_mode_round_trip(tmp_path, fakes):
         w.phone.send(json.dumps({"id": 43, "cmd": "screenshot"}))
         assert _wait(lambda: len(w.responses) >= 5)
         assert w.responses[0] == {"type": "pong"}
-        assert w.responses[1] == {"ack": 42}
-        assert w.responses[2] == {"id": 42, "status": "ok", "result": {}}
-        assert w.responses[3] == {"ack": 43}
-        assert w.responses[4]["status"] == "ok" and "image" in w.responses[4]["result"]
+        # Commands run on the executor thread, so an ack can overtake an earlier result;
+        # each command's ack still comes before its own result, and results keep order.
+        r = w.responses
+        click_res, shot_res = r.index({"id": 42, "status": "ok", "result": {}}), \
+            next(i for i, m in enumerate(r) if m.get("id") == 43)
+        assert r.index({"ack": 42}) < click_res < shot_res and r.index({"ack": 43}) < shot_res
+        assert r[shot_res]["status"] == "ok" and "image" in r[shot_res]["result"]
         # A replayed command (same id/cmd/params) is acked and answered but not run again.
         clicks = len(fakes.events)
         w.phone.send(json.dumps({"id": 42, "cmd": "click", "params": {"x": 1, "y": 1}}))
@@ -348,3 +354,108 @@ def test_second_instance_with_same_config_is_refused(tmp_path):
             f"sys.exit(0 if d.acquire_instance_lock(d.Config(pathlib.Path({str(cfg.path)!r}), {{}})) is None else 1)")
     assert subprocess.run([sys.executable, "-c", code], cwd=str(d.Path(d.__file__).parent)).returncode == 0
     first.close()
+
+
+def test_config_file_is_owner_only(tmp_path):
+    if os.name != "posix":
+        pytest.skip("POSIX permissions")
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_secret"})
+    cfg.save()
+    cfg.save()  # rewriting keeps it private too
+    assert (cfg.path.stat().st_mode & 0o777) == 0o600
+
+
+def test_cloud_discover_does_not_wake_itself(tmp_path):
+    w = FakeWorker("pk_test")
+    try:
+        d.discover_worker(d.Config(tmp_path / "c.toml", {"token": "pk_test", "api_url": w.api_url,
+                                                           "device_id": "ab" * 16}))
+        assert w.discovers == [{}]  # device_id here would send a wake-up to this device
+        oss = d.Config(tmp_path / "o.toml", {"opensource_server_enabled": True, "opensource_user_id": "pk_test",
+                                             "opensource_api_url": w.api_url, "device_id": "ab" * 16})
+        d.discover_worker(oss)
+        assert w.discovers[1] == {"device_id": "ab" * 16}  # the mcp-server requires it
+    finally:
+        w.close()
+
+
+def _connected_client(tmp_path, w, **extra):
+    cfg = d.Config(tmp_path / "c.toml", {"token": "pk_test", "api_url": w.api_url, "device_id": "ab" * 16, **extra})
+    client = d.DeviceClient(cfg)
+    client.start()
+    assert w.phone_ready.wait(10), client.status
+    assert _wait(lambda: client.status == d.CONNECTED)
+    return client
+
+
+def test_wake_up_for_current_worker_keeps_the_connection(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        first = w.phone
+        client._on_sse_event({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}",
+                              "target_device_id": "ab" * 16})
+        time.sleep(0.5)
+        assert w.phone is first and client.status == d.CONNECTED
+        client._last_heard -= 120  # silent for two minutes: a wake-up should reconnect
+        w.phone_ready.clear()
+        client._on_sse_event({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}",
+                              "target_device_id": "ab" * 16})
+        assert w.phone_ready.wait(10) and w.phone is not first
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_disconnect_ignores_wake_ups_until_connect(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        client.disconnect()
+        assert _wait(lambda: client.status == d.DISCONNECTED)
+        w.phone_ready.clear()
+        client._on_sse_event({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}",
+                              "target_device_id": "ab" * 16})
+        time.sleep(0.5)
+        assert not w.phone_ready.is_set() and client.paused
+        client.connect()
+        assert w.phone_ready.wait(10) and not client.paused
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_pings_are_answered_while_a_command_runs(tmp_path, fakes, monkeypatch):
+    release = threading.Event()
+
+    def slow(params):
+        release.wait(10)
+        return {}
+    monkeypatch.setitem(d.SPECIAL_COMMANDS, "slow", slow)
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        w.phone.send(json.dumps({"id": 1, "cmd": "slow"}))
+        assert _wait(lambda: {"ack": 1} in w.responses)
+        w.phone.send(json.dumps({"type": "ping"}))
+        assert _wait(lambda: {"type": "pong"} in w.responses)
+        assert not any(r.get("id") == 1 for r in w.responses)  # still running
+        release.set()
+        assert _wait(lambda: {"id": 1, "status": "ok", "result": {}} in w.responses)
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_reconnect_after_wake_up_rediscovers(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        n = len(w.discovers)
+        w.phone_ready.clear()
+        client._connect("ws://127.0.0.1:1")  # a wake-up naming a worker that is gone
+        assert w.phone_ready.wait(15), client.status  # came back via discovery
+        assert len(w.discovers) > n
+        client.stop()
+    finally:
+        w.close()

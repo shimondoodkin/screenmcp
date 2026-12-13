@@ -23,8 +23,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import queue
+import random
 import secrets
 import socket
 import sys
@@ -142,12 +144,16 @@ class Config:
             if isinstance(v, (str, bool, int, float)):
                 lines.append(f"{k} = {_toml_value(v)}")
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+        # The file holds the API key: create it owner-only (0600) from the start, so it is
+        # never readable by other users, not even between writing and renaming.
         try:
-            os.chmod(self.path, 0o600)  # holds the API key
-        except OSError:
+            os.unlink(tmp)  # a leftover temp file would keep its old permissions
+        except FileNotFoundError:
             pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, self.path)
         log.info("config saved to %s", self.path)
 
     # Same rules as config.rs is_ready / effective_token / effective_api_url.
@@ -221,8 +227,10 @@ def unregister_device(cfg: Config) -> dict:
                       cfg.effective_token(), {"deviceId": cfg.device_id})
 
 
-def discover_worker(cfg: Config, with_device: bool = False) -> str:
-    body = {"device_id": cfg.device_id} if with_device else {}
+def discover_worker(cfg: Config) -> str:
+    # The open-source mcp-server requires device_id. The cloud API must not get it: there
+    # device_id means "wake this device", so the device would send a wake-up to itself.
+    body = {"device_id": cfg.device_id} if cfg.opensource else {}
     data = _http_json("POST", f"{cfg.effective_api_url()}/api/discover", cfg.effective_token(), body)
     url = data.get("wsUrl")
     if not url:
@@ -263,7 +271,8 @@ class CommandError(Exception):
 
 def _mcp_to_result(out: dict) -> Any:
     """Convert a screenmcp_cli MCP tool result into the phone-protocol result value."""
-    content = (out or {}).get("content") or []
+    out = out or {}
+    content = out.get("content") or []
     if out.get("isError"):
         raise CommandError(content[0].get("text", "error") if content else "error")
     if not content:
@@ -379,6 +388,7 @@ class DeviceClient:
     AUTH_TIMEOUT = 10
     PING_TIMEOUT = 90       # drop the socket if the server stops pinging
     MAX_BACKOFF = 30
+    HEALTHY_SECS = 45       # the worker pings every 30 s; heard from within this = healthy
 
     def __init__(self, cfg: Config, on_status: Optional[Callable[[str], None]] = None):
         self.cfg = cfg
@@ -396,6 +406,10 @@ class DeviceClient:
         self._sse_gen = 0
         self._sse_resp = None             # open SSE response, closed on stop so the next one starts clean
         self.last_error = ""              # latest connection/SSE problem, for the GUI; "" once connected
+        self._paused = False              # user chose Disconnect: ignore wake-ups until Connect
+        self._last_heard = 0.0            # monotonic time of the last ping/command from the worker
+        self._jobs: "queue.Queue[dict]" = queue.Queue()  # commands waiting for the executor
+        self._executor: Optional[threading.Thread] = None
 
     # -- status ---------------------------------------------------------------
     def _set_status(self, status: str) -> None:
@@ -413,6 +427,7 @@ class DeviceClient:
     # -- lifecycle ------------------------------------------------------------
     def start(self) -> None:
         self._stopped.clear()
+        self._paused = False
         if not self.cfg.is_ready():
             self._set_status("Error: not configured (set an API key)")
             return
@@ -433,7 +448,7 @@ class DeviceClient:
                 resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-        self.disconnect()
+        self._drop()
 
     def restart(self, cfg: Optional[Config] = None) -> None:
         self.stop()
@@ -443,6 +458,11 @@ class DeviceClient:
         self.start()
 
     def connect(self, ws_url: Optional[str] = None, auto_reconnect: bool = True) -> None:
+        """Connect (the user's Connect). Ends a Disconnect, so wake-ups are accepted again."""
+        self._paused = False
+        self._connect(ws_url, auto_reconnect)
+
+    def _connect(self, ws_url: Optional[str] = None, auto_reconnect: bool = True) -> None:
         """Replace any current connection with a new one (optionally to a fixed worker URL)."""
         with self._lock:
             self._gen += 1
@@ -452,6 +472,12 @@ class DeviceClient:
                          name=f"ws-{gen}", daemon=True).start()
 
     def disconnect(self) -> None:
+        """Go offline until connect() or a restart. SSE wake-ups are ignored meanwhile:
+        otherwise the next controller request would silently undo the user's Disconnect."""
+        self._paused = True
+        self._drop()
+
+    def _drop(self) -> None:
         with self._lock:
             self._gen += 1
             self._close_ws()
@@ -464,6 +490,11 @@ class DeviceClient:
                 ws.close()
             except Exception:
                 pass
+
+    @property
+    def paused(self) -> bool:
+        """True after the user chose Disconnect, until Connect."""
+        return self._paused
 
     def _current(self, gen: int) -> bool:
         return gen == self._gen and not self._stopped.is_set()
@@ -484,7 +515,11 @@ class DeviceClient:
                     self._set_status(f"Error: {e}")
             if not (auto_reconnect and self._current(gen)):
                 break
-            delay = min(2 ** attempt, self.MAX_BACKOFF)
+            # A worker named by a wake-up may be draining (close code 1012) or gone, so
+            # reconnects ask discovery again instead of retrying that one URL forever.
+            ws_url = None
+            # Jitter, so clients dropped together (worker restart) don't return together.
+            delay = round(min(2 ** attempt, self.MAX_BACKOFF) * random.uniform(0.5, 1.0), 1)
             attempt += 1
             log.info("reconnecting in %ss", delay)
             if self._stopped.wait(delay):
@@ -508,6 +543,7 @@ class DeviceClient:
             self.worker_url = url
             try:
                 self._authenticate(ws)
+                self._last_heard = time.monotonic()
                 self._set_status(CONNECTED)
                 self._command_loop(gen, ws)
                 return True
@@ -555,12 +591,40 @@ class DeviceClient:
                 continue
             if msg.get("type") == "ping":
                 ws.send(json.dumps({"type": "pong"}))
-                last_ping = time.monotonic()
+                last_ping = self._last_heard = time.monotonic()
                 continue
             if "id" in msg and "cmd" in msg:
                 ws.send(json.dumps({"ack": msg["id"]}))  # ack first, like the other clients
-                ws.send(json.dumps(self.handle_command(msg)))
-                last_ping = time.monotonic()
+                self._submit(msg)
+                last_ping = self._last_heard = time.monotonic()
+
+    # -- command executor -------------------------------------------------------
+    # Commands run one at a time on a single executor thread, not on the receive loop:
+    # a long command (play_audio, a slow ui_tree) must not stop us answering pings, or
+    # the worker drops us after 60 s and the response is lost. One thread for the whole
+    # client (not one per connection) keeps commands in order across a reconnect, lets a
+    # replayed copy of a running command find its cached result, and sends a result on
+    # whatever connection is current when the command finishes.
+    def _submit(self, msg: dict) -> None:
+        self._jobs.put(msg)
+        with self._lock:
+            if self._executor is None or not self._executor.is_alive():
+                self._executor = threading.Thread(target=self._execute_jobs, name="commands", daemon=True)
+                self._executor.start()
+
+    def _execute_jobs(self) -> None:
+        while True:
+            msg = self._jobs.get()
+            resp = self.handle_command(msg)
+            with self._lock:
+                ws = self._ws
+            if ws is None:
+                log.warning("no connection to send the result of command id=%s", msg.get("id"))
+                continue
+            try:
+                ws.send(json.dumps(resp))
+            except Exception as e:
+                log.warning("couldn't send the result of command id=%s: %s", msg.get("id"), e)
 
     RECENT_COMMANDS = 64
     MAX_CACHED_RESPONSE = 64 * 1024  # big results come from read-only commands; re-running is harmless
@@ -588,8 +652,9 @@ class DeviceClient:
             while len(self._recent) > self.RECENT_COMMANDS:
                 self._recent.popitem(last=False)
             if isinstance(cmd_id, int):
-                # A lower id we haven't seen means the worker restarted and its ids reset.
-                self.last_ack = cmd_id if cmd_id < self.last_ack else max(self.last_ack, cmd_id)
+                # Ids arrive in increasing order; a lower one means the worker restarted
+                # and its ids reset. Either way the latest id is the one to report.
+                self.last_ack = cmd_id
         self.commands_handled += 1
         return resp
 
@@ -602,7 +667,7 @@ class DeviceClient:
         backoff = 1
         while sse_gen == self._sse_gen and not self._stopped.is_set():
             try:
-                url = f"{to_http_url(discover_worker(self.cfg, with_device=True))}/events?device_id={self.cfg.device_id}"
+                url = f"{to_http_url(discover_worker(self.cfg))}/events?device_id={self.cfg.device_id}"
             except Exception as e:
                 log.warning("SSE: discover failed (%s), using api events endpoint", e)
                 url = f"{self.cfg.effective_api_url()}/api/events"
@@ -660,9 +725,18 @@ class DeviceClient:
         if target != self.cfg.device_id or not ws_url:
             log.debug("SSE: connect for %s, ignoring", target)
             return
+        if self._paused:
+            log.info("SSE: wake-up ignored, disconnected by the user")
+            return
+        if (self.status == CONNECTED and to_ws_url(ws_url) == self.worker_url
+                and time.monotonic() - self._last_heard < self.HEALTHY_SECS):
+            # Already online on that worker and it pinged recently. Reconnecting would only
+            # cut off a command that may be running right now.
+            log.info("SSE: wake-up for %s, already connected there", ws_url)
+            return
         log.info("SSE: connect event -> %s", ws_url)
         # Cloud mode keeps reconnecting on its own; open-source mode waits for the next event.
-        self.connect(ws_url, auto_reconnect=not self.cfg.opensource)
+        self._connect(ws_url, auto_reconnect=not self.cfg.opensource)
 
 
 # === BROWSER SIGN-IN =========================================================
@@ -759,6 +833,8 @@ def status_text(client: "DeviceClient") -> str:
     cfg = client.cfg
     if not cfg.is_ready():
         return "Not signed in"
+    if client.paused:
+        return "Disconnected"
     s = client.status
     if s == CONNECTED:
         return "Connected"
@@ -777,7 +853,7 @@ def run_gui(client: DeviceClient) -> None:
         import tkinter as tk
         from tkinter import ttk
     except ImportError as e:
-        sys.exit(f"--gui needs pystray and tkinter ({e}). Install with: pip install 'screenmcp-cli[gui]'"
+        sys.exit(f"--gui needs pystray and tkinter ({e}). Install with: pip install pystray"
                  " (on Linux also: sudo apt install python3-tk)")
 
     _set_dpi_aware()  # before Tk reads the screen DPI, see _set_dpi_aware
@@ -801,7 +877,11 @@ def run_gui(client: DeviceClient) -> None:
         return client.status in (CONNECTED, CONNECTING, RECONNECTING)
 
     def can_connect() -> bool:
-        return client.cfg.is_ready() and not connected()
+        return client.cfg.is_ready() and (client.paused or not connected())
+
+    def can_disconnect() -> bool:
+        # Open-source mode is "online" while waiting for wake-ups, so it can be paused too.
+        return client.cfg.is_ready() and not client.paused and (connected() or client.cfg.opensource)
 
     window: Dict[str, Any] = {}
 
@@ -819,6 +899,8 @@ def run_gui(client: DeviceClient) -> None:
                       f"Commands handled: {client.commands_handled}.")
         elif not cfg.is_ready():
             detail = "Sign in with your ScreenMCP account to put this computer online."
+        elif client.paused:
+            detail = "You disconnected this computer. Click Connect to put it online again."
         elif client.last_error:
             detail = f"Problem: {client.last_error}"
         elif cfg.opensource:
@@ -827,7 +909,7 @@ def run_gui(client: DeviceClient) -> None:
             detail = "Click Connect to put this computer online."
         w["detail"].set(detail)
         w["connect"].configure(state="normal" if can_connect() else "disabled")
-        w["disconnect"].configure(state="normal" if connected() else "disabled")
+        w["disconnect"].configure(state="normal" if can_disconnect() else "disabled")
         signed_in = bool(cfg.token)
         w["account"].set(f"Signed in as {cfg.email}" if cfg.email
                          else "Using an API key" if signed_in else "Not signed in")
@@ -1003,8 +1085,11 @@ def run_gui(client: DeviceClient) -> None:
 
         w["save"] = ttk.Button(foot, text="Save", command=save)
         w["save"].grid(row=0, column=1, sticky="e")
+        # Also here, not only in the tray menu: some Linux trays have no menu at all.
+        ttk.Button(foot, text="Quit", command=lambda: quit_app(window.get("icon"))).grid(
+            row=0, column=2, sticky="e", padx=("4.5p", "0p"))
         ttk.Label(frm, text="Closing this window keeps ScreenMCP running in the tray. "
-                            "To stop it, choose Quit from the tray icon menu.",
+                            "To stop it, click Quit or choose Quit from the tray icon menu.",
                   foreground="#777", wraplength="315p").grid(row=7, column=0, columnspan=2, sticky="w", pady=("7.5p", "0p"))
 
         top.protocol("WM_DELETE_WINDOW", top.withdraw)  # closing hides; quit from the tray
@@ -1030,7 +1115,7 @@ def run_gui(client: DeviceClient) -> None:
         pystray.MenuItem("Open dashboard", lambda *_: webbrowser.open(DASHBOARD_URL),
                          enabled=lambda _i: not client.cfg.opensource),
         pystray.MenuItem("Connect", lambda *_: client.connect(), enabled=lambda _i: can_connect()),
-        pystray.MenuItem("Disconnect", lambda *_: client.disconnect(), enabled=lambda _i: connected()),
+        pystray.MenuItem("Disconnect", lambda *_: client.disconnect(), enabled=lambda _i: can_disconnect()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit ScreenMCP", quit_app),
     )
@@ -1093,7 +1178,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="screenmcp-desktop",
         description="Open-source ScreenMCP desktop client: lets your ScreenMCP account control this computer.")
     p.add_argument("--gui", action="store_true", help="show a tray icon and settings window")
-    p.add_argument("--api-key", help="ScreenMCP API key (pk_...); saved to the config file")
+    p.add_argument("--api-key", default=os.environ.get("SCREENMCP_API_KEY"),
+                   help="ScreenMCP API key (pk_...); saved to the config file. Prefer the "
+                        "SCREENMCP_API_KEY environment variable: other local users can see command-line "
+                        "arguments in the process list")
     p.add_argument("--api-url", help=f"API server URL (default {DEFAULT_API_URL})")
     p.add_argument("--worker-url", help="connect straight to this worker, skipping discovery")
     p.add_argument("--device-name", help="name shown in the dashboard (default: hostname)")
@@ -1109,7 +1197,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def setup_logging(verbose: bool) -> None:
+def setup_logging(verbose: bool, log_dir: Optional[Path] = None) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
     file_fmt = logging.Formatter(f"%(asctime)s [{os.getpid()}] %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     root = logging.getLogger()
@@ -1118,8 +1206,11 @@ def setup_logging(verbose: bool) -> None:
     h.setFormatter(fmt)
     root.addHandler(h)
     try:
-        config_dir().mkdir(parents=True, exist_ok=True)
-        fh = logging.FileHandler(config_dir() / "screenmcp-python.log", encoding="utf-8")
+        log_dir = log_dir or config_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        # Rotated, so a client left running for months doesn't fill the disk.
+        fh = logging.handlers.RotatingFileHandler(log_dir / "screenmcp-python.log", maxBytes=1_000_000,
+                                                  backupCount=3, encoding="utf-8")
         fh.setFormatter(file_fmt)
         root.addHandler(fh)
     except OSError:
@@ -1149,7 +1240,7 @@ def apply_args(cfg: Config, args: argparse.Namespace) -> bool:
 
 def main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
-    setup_logging(args.verbose)
+    setup_logging(args.verbose, args.config.absolute().parent if args.config else None)
     cfg = Config.load(args.config)
     if apply_args(cfg, args):
         cfg.save()
