@@ -39,7 +39,7 @@ VERSION_FILES = [
     ("python-cli/pyproject.toml", r'^version = ".*"', 'version = "{version}"'),
     ("python-cli/screenmcp_desktop.py", r'^VERSION = "[^"]*"', 'VERSION = "{version}"'),
     # Android app
-    ("app/build.gradle.kts", r'versionName = ".*"', 'versionName = "{version}"'),
+    ("android/app/build.gradle.kts", r'versionName = ".*"', 'versionName = "{version}"'),
 ]
 
 
@@ -154,12 +154,12 @@ def main():
             changed = True
 
     # Bump Android versionCode
-    gradle_path = ROOT / "app" / "build.gradle.kts"
+    gradle_path = ROOT / "android" / "app" / "build.gradle.kts"
     if gradle_path.exists():
         if args.dry_run:
             match = re.search(r"versionCode = (\d+)", gradle_path.read_text())
             if match:
-                print(f"  app/build.gradle.kts: versionCode {match.group(1)} -> {int(match.group(1)) + 1}")
+                print(f"  android/app/build.gradle.kts: versionCode {match.group(1)} -> {int(match.group(1)) + 1}")
         else:
             bump_android_version_code(gradle_path)
         changed = True
@@ -173,7 +173,7 @@ def main():
     # Step 2: Stage and commit
     print("Committing...")
     files_to_stage = [rel_path for rel_path, _, _ in VERSION_FILES]
-    files_to_stage.append("app/build.gradle.kts")
+    files_to_stage.append("android/app/build.gradle.kts")
     existing_files = [f for f in files_to_stage if (ROOT / f).exists()]
     run(["git", "add"] + existing_files, dry_run=args.dry_run)
     run(["git", "commit", "-m", f"Release {tag}"], dry_run=args.dry_run)

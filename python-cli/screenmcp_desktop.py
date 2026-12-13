@@ -43,7 +43,7 @@ from typing import Any, Callable, Dict, Optional
 
 import screenmcp_cli as cli
 
-VERSION = "0.3.10"  # set from the release tag by .github/workflows/release.yml
+VERSION = "0.3.11"  # set from the release tag by .github/workflows/release.yml
 DEFAULT_API_URL = "https://api.screenmcp.com"
 SIGN_IN_URL = "https://screenmcp.com/auth/desktop?port={port}&state={state}"
 WEBSITE_URL = "https://screenmcp.com"

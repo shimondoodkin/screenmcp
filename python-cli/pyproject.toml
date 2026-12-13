@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "screenmcp-cli"
-version = "0.3.10"
+version = "0.3.11"
 description = "ScreenMCP desktop control in plain Python: local stdio MCP server + open-source cloud client."
 requires-python = ">=3.9"
 license = {text = "MIT"}
