@@ -10,6 +10,12 @@ use tracing::{error, info, warn};
 
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 
+/// Close code the worker sends when a newer connection for the same device_id replaced
+/// this one. Don't reconnect on it. (1012 means the worker is draining: do reconnect.)
+const REPLACED_CLOSE_CODE: u16 = 4001;
+pub const REPLACED_MESSAGE: &str =
+    "Another ScreenMCP client connected with this device ID, so this one went offline. Click Connect to take over.";
+
 use crate::commands;
 use crate::config::Config;
 
@@ -435,7 +441,19 @@ async fn run_connection(
                         let _ = ws_tx.send(Message::Pong(data)).await;
                         last_pong = Instant::now();
                     }
-                    Some(Ok(Message::Close(_))) | None => {
+                    Some(Ok(Message::Close(frame))) => {
+                        if frame.as_ref().map(|f| u16::from(f.code)) == Some(REPLACED_CLOSE_CODE) {
+                            // A newer connection for this device_id took over. Reconnecting
+                            // would take it back and the two would fight forever.
+                            warn!("replaced by another connection for this device; not reconnecting");
+                            let _ = status_tx.send(ConnectionStatus::Error(REPLACED_MESSAGE.to_string()));
+                            return;
+                        }
+                        // Anything else, including 1012 (worker draining): reconnect below.
+                        info!("websocket closed by server: {:?}", frame.as_ref().map(|f| f.code));
+                        break;
+                    }
+                    None => {
                         info!("websocket closed by server");
                         break;
                     }
@@ -636,7 +654,19 @@ async fn run_connection_to_worker(
                         let _ = ws_tx.send(Message::Pong(data)).await;
                         last_pong = Instant::now();
                     }
-                    Some(Ok(Message::Close(_))) | None => {
+                    Some(Ok(Message::Close(frame))) => {
+                        if frame.as_ref().map(|f| u16::from(f.code)) == Some(REPLACED_CLOSE_CODE) {
+                            // A newer connection for this device_id took over. Reconnecting
+                            // would take it back and the two would fight forever.
+                            warn!("replaced by another connection for this device; not reconnecting");
+                            let _ = status_tx.send(ConnectionStatus::Error(REPLACED_MESSAGE.to_string()));
+                            return;
+                        }
+                        // Anything else, including 1012 (worker draining): reconnect below.
+                        info!("websocket closed by server: {:?}", frame.as_ref().map(|f| f.code));
+                        break;
+                    }
+                    None => {
                         info!("websocket closed by server");
                         break;
                     }
@@ -758,6 +788,12 @@ async fn run_sse_listener(config: Config, cmd_tx: mpsc::Sender<WsCommand>) {
                                                 } else {
                                                     info!("SSE: connect event for different device ({target}), ignoring");
                                                 }
+                                            }
+                                            "replaced" => {
+                                                // A newer event stream for this device took over
+                                                // (another client with the same device ID).
+                                                warn!("SSE: replaced by another stream for this device; stopping");
+                                                return;
                                             }
                                             other => {
                                                 info!("SSE: received event type={other}");

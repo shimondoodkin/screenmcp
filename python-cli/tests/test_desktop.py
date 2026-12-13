@@ -459,3 +459,72 @@ def test_reconnect_after_wake_up_rediscovers(tmp_path, fakes):
         client.stop()
     finally:
         w.close()
+
+
+def test_browser_sign_in_requires_the_state_it_sent(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    opened = []
+    monkeypatch.setattr(d.webbrowser, "open", lambda url: opened.append(url) or True)
+    cfg = d.Config(tmp_path / "c.toml", {})
+    t = d.browser_sign_in(cfg, timeout=10)
+    assert _wait(lambda: opened)
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(opened[0]).query)
+    base = f"http://127.0.0.1:{q['port'][0]}/callback"
+    with pytest.raises(urllib.error.HTTPError):  # a planted key without our state
+        urllib.request.urlopen(f"{base}?token=pk_attacker&state=guess", timeout=5)
+    assert cfg.token == ""
+    urllib.request.urlopen(f"{base}?token=pk_mine&email=a%40b.c&state={q['state'][0]}", timeout=5).read()
+    t.join(5)
+    assert cfg.token == "pk_mine" and cfg.email == "a@b.c"
+
+
+def test_replaced_connection_does_not_reconnect(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        w.phone_ready.clear()
+        w.phone.close(code=d.REPLACED_CLOSE_CODE, reason="replaced: another connection for this device_id")
+        assert _wait(lambda: client.last_error == d.REPLACED_MESSAGE)
+        time.sleep(2.5)  # past the first reconnect delay
+        assert not w.phone_ready.is_set() and client.paused and client.status == d.DISCONNECTED
+        client._on_sse_event({"type": "connect", "wsUrl": f"ws://127.0.0.1:{w.ws_port}",
+                              "target_device_id": "ab" * 16})
+        time.sleep(0.5)
+        assert not w.phone_ready.is_set()  # wake-ups ignored too
+        client.connect()  # the user takes over
+        assert w.phone_ready.wait(10)
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_drain_close_reconnects(tmp_path, fakes):
+    w = FakeWorker("pk_test")
+    try:
+        client = _connected_client(tmp_path, w)
+        w.phone_ready.clear()
+        w.phone.close(code=1012, reason="worker draining, reconnect")
+        assert w.phone_ready.wait(10)
+        assert not client.paused
+        client.stop()
+    finally:
+        w.close()
+
+
+def test_replaced_sse_event_stops_the_stream(tmp_path, fakes):
+    w = FakeWorker("pk_test", discover_http=True)  # discovery -> SSE port; WS via worker_url
+    try:
+        client = _connected_client(tmp_path, w, worker_url=f"ws://127.0.0.1:{w.ws_port}")
+        assert w.sse_ready.wait(10)
+        gen = client._sse_gen
+        w.push_sse({"type": "replaced", "reason": "another stream"})
+        assert _wait(lambda: client.paused and client._sse_gen != gen and client.status == d.DISCONNECTED)
+        assert client.last_error == d.REPLACED_MESSAGE
+        w.sse_ready.clear()
+        client.connect()
+        assert w.sse_ready.wait(10)  # Connect restarts the event stream
+        client.stop()
+    finally:
+        w.close()

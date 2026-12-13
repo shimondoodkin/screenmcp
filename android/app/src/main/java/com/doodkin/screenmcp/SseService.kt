@@ -249,6 +249,16 @@ class SseService : Service() {
 
             when (type) {
                 "connect" -> handleConnectEvent(json)
+                "replaced" -> {
+                    // A newer event stream for this device took over; reconnecting would
+                    // take it back from the other client forever.
+                    AppLog.add("SSE", "Replaced by another stream for this device; stopping")
+                    shouldReconnect = false
+                    handler.post {
+                        disconnectSse()
+                        updateNotification("Stopped: another connection took over this device")
+                    }
+                }
                 else -> Log.d(TAG, "Ignoring SSE event type: $type")
             }
         } catch (e: Exception) {

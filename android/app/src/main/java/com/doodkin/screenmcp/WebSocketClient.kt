@@ -28,6 +28,8 @@ class WebSocketClient(
     private val onLog: ((String) -> Unit)? = null
 ) {
     companion object {
+        /** Worker close code: a newer connection for this device replaced this one. */
+        const val REPLACED_CLOSE_CODE = 4001
         private const val TAG = "WebSocketClient"
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
         private const val MAX_RECONNECT_ATTEMPTS = 10
@@ -245,6 +247,14 @@ class WebSocketClient(
                 isConnected.set(false)
                 isConnecting.set(false)
                 if (myGeneration != connectionGeneration) return
+                if (code == REPLACED_CLOSE_CODE) {
+                    // A newer connection for this device_id took over. Reconnecting would
+                    // take it back and the two would fight forever. (1012 = worker
+                    // draining: an ordinary close, reconnect below.)
+                    shouldReconnect.set(false)
+                    handler.post { onStatusChange("Disconnected: another connection took over this device") }
+                    return
+                }
                 handler.post { onStatusChange("Disconnected") }
                 scheduleReconnect()
             }

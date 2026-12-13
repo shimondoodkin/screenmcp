@@ -5,6 +5,32 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 
+/// Random value put in the sign-in URL; the browser callback must send it back.
+/// Without the check, any web page that found this server's port could redirect
+/// here with its own API key and take over this computer. Each value is used once.
+static PENDING_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn new_state() -> String {
+    let mut bytes = [0u8; 24];
+    getrandom::getrandom(&mut bytes).expect("no system random source");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// True if `state` is the value from the sign-in we started; consumes it.
+fn take_state(state: Option<&str>) -> bool {
+    let mut pending = match PENDING_STATE.lock() {
+        Ok(p) => p,
+        Err(p) => p.into_inner(),
+    };
+    match (pending.as_deref(), state) {
+        (Some(expected), Some(got)) if expected == got => {
+            *pending = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Events from the local server to the tray/main app.
 #[derive(Debug)]
 pub enum LocalServerEvent {
@@ -40,7 +66,11 @@ pub async fn start_local_server(event_tx: mpsc::Sender<LocalServerEvent>) -> u16
 
 /// Open browser to screenmcp.com for Google sign-in.
 pub fn open_google_sign_in(port: u16, _api_url: &str) {
-    let url = format!("https://screenmcp.com/auth/desktop?port={port}");
+    let state = new_state();
+    if let Ok(mut pending) = PENDING_STATE.lock() {
+        *pending = Some(state.clone());
+    }
+    let url = format!("https://screenmcp.com/auth/desktop?port={port}&state={state}");
     info!("opening browser for Google sign-in: {url}");
     if let Err(e) = open::that(&url) {
         error!("failed to open browser: {e}");
@@ -83,6 +113,19 @@ async fn handle_connection(
 async fn handle_callback(query: &str, event_tx: &mpsc::Sender<LocalServerEvent>) -> String {
     let token = parse_query_param(query, "token");
     let email = parse_query_param(query, "email").unwrap_or_default();
+    if token.is_some() && !take_state(parse_query_param(query, "state").as_deref()) {
+        warn!("sign-in callback with a missing or wrong state, ignored");
+        return http_response(
+            400,
+            "text/html",
+            concat!(
+                "<!DOCTYPE html><html><body style='font-family:system-ui;text-align:center;padding:60px'>",
+                "<h2 style='color:#c62828'>Sign-in failed</h2>",
+                "<p style='color:#666'>This link didn't come from this app's sign-in. Start it again from the app.</p>",
+                "</body></html>"
+            ),
+        );
+    }
 
     match token {
         Some(token) if !token.is_empty() => {
@@ -175,4 +218,20 @@ fn http_response(status: u16, content_type: &str, body: &str) -> String {
          {body}",
         body.len()
     )
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn callback_state_must_match_and_is_single_use() {
+        let state = new_state();
+        assert_eq!(state.len(), 48);
+        *PENDING_STATE.lock().unwrap() = Some(state.clone());
+        assert!(!take_state(None));
+        assert!(!take_state(Some("guess")));
+        assert!(take_state(Some(&state)));
+        assert!(!take_state(Some(&state)), "a state works once");
+    }
 }

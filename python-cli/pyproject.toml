@@ -1,8 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "screenmcp-cli"
-version = "0.1.0"
+version = "0.3.9"
 description = "ScreenMCP desktop control in plain Python: local stdio MCP server + open-source cloud client."
 requires-python = ">=3.9"
+license = {text = "MIT"}
 dependencies = ["mss", "pynput", "Pillow", "pyperclip", "pygetwindow; sys_platform == 'win32'",
                 "comtypes; sys_platform == 'win32'", "websockets>=13", "tomli; python_version < '3.11'"]
 

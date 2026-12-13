@@ -71,11 +71,13 @@ pub async fn run_sse_listener(
                                             buffer = buffer[pos + 2..].to_string();
 
                                             if let Some(json_str) = parse_sse_data(&event_text) {
-                                                handle_sse_event(
+                                                if handle_sse_event(
                                                     &json_str,
                                                     &device_id,
                                                     &ws_cmd_tx,
-                                                ).await;
+                                                ).await {
+                                                    return; // replaced: don't reconnect
+                                                }
                                             }
                                         }
                                     }
@@ -170,12 +172,12 @@ async fn handle_sse_event(
     json_str: &str,
     device_id: &str,
     ws_cmd_tx: &mpsc::Sender<WsCommand>,
-) {
+) -> bool {
     let value: serde_json::Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(e) => {
             warn!("SSE event parse error: {e}, data: {json_str}");
-            return;
+            return false;
         }
     };
 
@@ -191,7 +193,7 @@ async fn handle_sse_event(
 
             if target_device_id.is_empty() || ws_url.is_empty() {
                 warn!("SSE connect event missing wsUrl or target_device_id");
-                return;
+                return false;
             }
 
             if target_device_id != device_id {
@@ -199,7 +201,7 @@ async fn handle_sse_event(
                     "SSE connect event for different device: {} (ours: {}), ignoring",
                     target_device_id, device_id
                 );
-                return;
+                return false;
             }
 
             info!("SSE connect event for our device, wsUrl={ws_url}");
@@ -210,8 +212,15 @@ async fn handle_sse_event(
                 error!("failed to send ConnectToWorker command: {e}");
             }
         }
+        "replaced" => {
+            // A newer event stream for this device took over (another client with the
+            // same device ID). Reconnecting would take it back; stop instead.
+            warn!("SSE replaced by another stream for this device; stopping");
+            return true;
+        }
         other => {
             info!("SSE event type={other}, ignoring");
         }
     }
+    false
 }

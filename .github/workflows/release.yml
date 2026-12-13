@@ -427,8 +427,52 @@ jobs:
           name: screenmcp-linux-deb
           path: screenmcp-linux-*.deb
 
+  build-python:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Stamp version from tag
+        working-directory: python-cli
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -i "s/^version = \".*\"/version = \"${version}\"/" pyproject.toml
+          sed -i "s/^VERSION = \"[^\"]*\"/VERSION = \"${version}\"/" screenmcp_desktop.py
+          grep -n "^version" pyproject.toml
+          grep -n "^VERSION" screenmcp_desktop.py
+
+      - name: Test
+        working-directory: python-cli
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          pip install -r requirements.txt pytest
+          xvfb-run -a python -m pytest -q -p no:cacheprovider
+
+      - name: Build wheel, sdist and source zip
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          pip install build
+          python -m build python-cli --outdir dist
+          staging="screenmcp-python-${GITHUB_REF_NAME}"
+          mkdir -p "${staging}"
+          cp python-cli/screenmcp_desktop.py python-cli/screenmcp_cli.py python-cli/requirements.txt \
+             python-cli/pyproject.toml python-cli/README.md LICENSE "${staging}/"
+          zip -r "dist/${staging}.zip" "${staging}"
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenmcp-python
+          path: dist/*
+
   release:
-    needs: [build-desktop, build-android, build-windows-installer, build-linux-deb]
+    needs: [build-desktop, build-android, build-windows-installer, build-linux-deb, build-python]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -441,7 +485,7 @@ jobs:
       - name: Collect release assets
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' -o -name '*.dmg' -o -name '*.deb' -o -name 'screenmcp-setup-*-x86_64.exe' \) -exec mv {} release/ \;
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' -o -name '*.dmg' -o -name '*.deb' -o -name '*.whl' -o -name 'screenmcp-setup-*-x86_64.exe' \) -exec mv {} release/ \;
           ls -lh release/
 
       - name: Generate checksums
@@ -470,6 +514,8 @@ jobs:
             | **Linux (.deb)** | `screenmcp-linux-*-amd64.deb` | Debian/Ubuntu x86_64 |
             | **Linux (.tar.gz)** | `screenmcp-linux-*.tar.gz` | x86_64 |
             | **Android** | `screenmcp-android-*.apk` | ARM/x86 |
+            | **Python (open source)** | `screenmcp-python-*.zip` | Readable source of the desktop client + local CLI, any OS |
+            | **Python wheel** | `screenmcp_cli-*.whl` | `pip install` it; gives `screenmcp-desktop` and `screenmcp-cli` |
 
             ## macOS Installation
 
@@ -495,6 +541,16 @@ jobs:
             sudo dpkg -i screenmcp-linux-*-amd64.deb
             ```
             Or extract the `.tar.gz` and run the `screenmcp-linux` binary directly.
+
+            ## Python (open-source desktop client)
+
+            Plain Python you can read before you run it. Extract the zip, then:
+            ```bash
+            pip install -r requirements.txt pystray
+            SCREENMCP_API_KEY=pk_... python screenmcp_desktop.py   # headless
+            python screenmcp_desktop.py --gui                      # tray icon + settings window
+            ```
+            Or `pip install screenmcp_cli-*.whl` and run `screenmcp-desktop`.
 
             ## Android
 
