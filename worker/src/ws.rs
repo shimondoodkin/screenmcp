@@ -240,6 +240,20 @@ async fn handle_internal(
     }
 }
 
+/// WebSocket close code for a connection replaced by a newer one for the same
+/// device_id (here or on another worker). Clients must NOT reconnect on it:
+/// another instance with the same device id is now connected, and reconnecting
+/// would knock that one off in turn.
+pub const CLOSE_REPLACED: u16 = 4001;
+
+fn replaced_close_frame() -> Message {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    Message::Close(Some(CloseFrame {
+        code: CLOSE_REPLACED.into(),
+        reason: "replaced: another connection for this device_id".into(),
+    }))
+}
+
 /// Close frame sent to clients when the worker drains: 1012 "service restart",
 /// which tells them to reconnect.
 fn drain_close_frame() -> Message {
@@ -619,7 +633,7 @@ async fn handle_phone_connection(
                     None => {
                         // A newer connection for this device replaced or evicted us
                         info!(device_id, "phone connection superseded, closing");
-                        let _ = ws_tx.send(Message::Close(None)).await;
+                        let _ = ws_tx.send(replaced_close_frame()).await;
                         break;
                     }
                 }
@@ -982,7 +996,14 @@ async fn handle_sse(
                             break;
                         }
                     }
-                    None => break, // channel closed (replaced by new SSE connection)
+                    None => {
+                        // Replaced by a newer stream for this device (here or on
+                        // another worker). Tell the client not to reconnect.
+                        let _ = writer
+                            .write_all(b"data: {\"type\":\"replaced\",\"reason\":\"another connection for this device_id\"}\n\n")
+                            .await;
+                        break;
+                    }
                 }
             }
             _ = heartbeat.tick() => {
